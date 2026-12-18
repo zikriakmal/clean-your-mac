@@ -47,6 +47,32 @@ pub fn app_name(app: &Path) -> String {
     app.file_stem().unwrap_or_default().to_string_lossy().into()
 }
 
+/// True while anything runs from inside `app`: the app itself or one of its helpers.
+pub fn is_running(app: &Path) -> bool {
+    let Ok(out) = Command::new("ps").args(["-axo", "comm="]).output() else {
+        return false;
+    };
+    let inside = format!("{}/", app.display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|exe| exe.starts_with(&inside))
+}
+
+/// Asks the app to quit, like Quit in its menu (it may ask to save documents first).
+pub fn quit(app: &Path) {
+    let _ = Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "tell application (item 1 of argv) to quit",
+            "-e",
+            "end run",
+        ])
+        .arg(app)
+        .spawn();
+}
+
 /// The app and everything it left in ~/Library, all pre-selected.
 pub fn app_with_leftovers(app: &Path, progress: &Progress) -> Vec<Item> {
     let bundle_id = bundle_id(app);
@@ -116,6 +142,14 @@ mod tests {
             assert!(!is_leftover(entry, id, "Slack"), "{entry}");
         }
         assert!(!is_leftover("com.x.y", None, "Slack"));
+    }
+
+    #[test]
+    fn notices_a_running_app() {
+        // This test runs from inside target/debug, so that folder counts as a running "app".
+        let exe = std::env::current_exe().unwrap();
+        assert!(is_running(exe.parent().unwrap()));
+        assert!(!is_running(Path::new("/Applications/No Such App.app")));
     }
 
     #[test]

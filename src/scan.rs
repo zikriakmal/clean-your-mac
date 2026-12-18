@@ -217,8 +217,8 @@ pub fn large_files(dir: &Path, min_size: u64, progress: &Progress) -> Vec<Item> 
         "Looking for large files",
         progress,
         &mut |path, meta| {
-            if meta.len() >= min_size {
-                found.push(Item::new(path, meta.len(), false));
+            if on_disk(meta) >= min_size {
+                found.push(Item::new(path, on_disk(meta), false));
             }
         },
     );
@@ -231,7 +231,7 @@ pub fn unused_files(dir: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<
     walk_files_with_progress(dir, "Checking files", progress, &mut |path, meta| {
         let last_used = meta.modified().into_iter().chain(meta.accessed()).max();
         if last_used.is_some_and(|t| t < cutoff) {
-            found.push(Item::new(path, meta.len(), false));
+            found.push(Item::new(path, on_disk(meta), false));
         }
     });
     found
@@ -314,7 +314,6 @@ pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
             progress.advance(paths.len());
             vec![paths]
         } else {
-            // shortcut: identical = same 64-bit hash of the full contents; a byte-by-byte compare would rule out hash collisions entirely.
             group_by(paths, |p| {
                 progress.advance(1);
                 if progress.is_cancelled() {
@@ -323,11 +322,16 @@ pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
                 hash_file(p, u64::MAX)
             })
         };
-        for mut copies in groups {
+        // Hashes can collide; what gets trashed must be proven identical byte for byte.
+        for mut copies in groups.into_iter().flat_map(split_identical) {
+            if progress.is_cancelled() {
+                return vec![];
+            }
             copies.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
             let group = found.len();
             for (i, path) in copies.into_iter().enumerate() {
-                let mut item = Item::new(path, size, false);
+                let freed = fs::metadata(&path).map_or(size, |m| on_disk(&m));
+                let mut item = Item::new(path, freed, false);
                 item.selected = i > 0;
                 item.group = Some(group);
                 found.push(item);
@@ -360,6 +364,18 @@ pub fn main_folders(progress: &Progress) -> Vec<Item> {
 
 /// Total size of a file or folder; symlinks are not followed. Stops early (returning a partial size) if cancelled.
 pub fn size_of(path: &Path, progress: &Progress) -> u64 {
+    disk_usage(path, progress, &mut HashSet::new())
+}
+
+/// Space a file really takes: sparse and compressed files count only their stored blocks,
+/// like Finder does.
+// shortcut: APFS clones share blocks but each still counts in full; stat can't tell them apart.
+fn on_disk(meta: &Metadata) -> u64 {
+    meta.blocks() * 512
+}
+
+/// `size_of`, counting a file with several hard links once (`seen` holds their inodes).
+fn disk_usage(path: &Path, progress: &Progress, seen: &mut HashSet<(u64, u64)>) -> u64 {
     if progress.is_cancelled() {
         return 0;
     }
@@ -367,13 +383,14 @@ pub fn size_of(path: &Path, progress: &Progress) -> u64 {
         return 0;
     };
     if !meta.is_dir() {
-        return meta.len();
+        let linked_again = meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino()));
+        return if linked_again { 0 } else { on_disk(&meta) };
     }
     fs::read_dir(path)
         .map(|entries| {
             entries
                 .flatten()
-                .map(|e| size_of(&e.path(), progress))
+                .map(|e| disk_usage(&e.path(), progress, seen))
                 .sum()
         })
         .unwrap_or(0)
@@ -469,6 +486,49 @@ fn group_by(paths: Vec<PathBuf>, mut key: impl FnMut(&Path) -> Option<u64>) -> V
 }
 
 /// Hash of the first `limit` bytes of a file.
+/// Splits files into sets with exactly the same bytes; files without a twin are dropped.
+fn split_identical(paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
+    let mut sets: Vec<Vec<PathBuf>> = vec![];
+    for path in paths {
+        match sets.iter_mut().find(|set| same_bytes(&set[0], &path)) {
+            Some(set) => set.push(path),
+            None => sets.push(vec![path]),
+        }
+    }
+    sets.retain(|set| set.len() > 1);
+    sets
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    let (Ok(mut a), Ok(mut b)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let (mut buf_a, mut buf_b) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+    loop {
+        let Ok(n) = read_full(&mut a, &mut buf_a) else {
+            return false;
+        };
+        if read_full(&mut b, &mut buf_b).ok() != Some(n) || buf_a[..n] != buf_b[..n] {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+    }
+}
+
+/// Reads until `buf` is full or the file ends, so both files are compared in equal chunks.
+fn read_full(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
 fn hash_file(path: &Path, limit: u64) -> Option<u64> {
     let mut reader = File::open(path).ok()?.take(limit);
     let mut hasher = DefaultHasher::new();
@@ -527,7 +587,10 @@ mod tests {
         let found = unused_files(&dir, cutoff, &progress);
         let names: Vec<_> = found.iter().map(Item::name).collect();
         assert_eq!(names, ["old.txt"]);
-        assert_eq!(size_of(&dir, &Progress::default()), 3 + 5 + 1);
+        let on_disk_of = |p: &str| on_disk(&fs::metadata(dir.join(p)).unwrap());
+        let expected =
+            on_disk_of("new.txt") + on_disk_of("sub/old.txt") + on_disk_of("Foo.app/old_in_bundle");
+        assert_eq!(size_of(&dir, &Progress::default()), expected);
         assert_eq!(progress.snapshot().total, 3); // new.txt, sub, Foo.app
         assert_finished(&progress);
 
@@ -541,7 +604,7 @@ mod tests {
         fs::write(dir.join("web/package.json"), "{}").unwrap();
         fs::create_dir_all(dir.join("rust/target/debug")).unwrap();
         fs::write(dir.join("rust/Cargo.toml"), "").unwrap();
-        fs::write(dir.join("rust/target/debug/app"), vec![0u8; 2000]).unwrap();
+        fs::write(dir.join("rust/target/debug/app"), vec![1u8; 200_000]).unwrap();
         fs::create_dir_all(dir.join("notes/target")).unwrap(); // no Cargo.toml: not a build folder
 
         let progress = Progress::default();
@@ -583,8 +646,43 @@ mod tests {
         );
         assert_finished(&progress);
 
-        let big = large_files(&dir, 1000, &progress);
+        let big = large_files(&dir, 100_000, &progress);
         assert_eq!(mine(big), ["rust/target/debug/app"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sizes_count_real_disk_use() {
+        let dir = temp_dir("sizes");
+        // A 100 MB sparse file stores almost nothing; Finder would show a few KB.
+        File::create(dir.join("sparse"))
+            .unwrap()
+            .set_len(100 << 20)
+            .unwrap();
+        fs::write(dir.join("data"), vec![1u8; 64 * 1024]).unwrap();
+        fs::hard_link(dir.join("data"), dir.join("data_link")).unwrap();
+
+        let size = size_of(&dir, &Progress::default());
+        let data = on_disk(&fs::metadata(dir.join("data")).unwrap());
+        assert!(data >= 64 * 1024);
+        assert!(
+            size >= data && size < data + (1 << 20),
+            "sparse counted in full or link twice: {size}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_byte_identical_files_are_duplicates() {
+        let dir = temp_dir("bytes");
+        fs::write(dir.join("a"), "same").unwrap();
+        fs::write(dir.join("b"), "same").unwrap();
+        fs::write(dir.join("c"), "diff").unwrap();
+        fs::write(dir.join("d"), "diff!").unwrap();
+        let sets = split_identical(["a", "c", "b", "d"].map(|n| dir.join(n)).to_vec());
+        assert_eq!(sets, [vec![dir.join("a"), dir.join("b")]]);
 
         fs::remove_dir_all(&dir).unwrap();
     }

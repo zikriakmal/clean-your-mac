@@ -37,6 +37,22 @@ pub fn notify(title: &str, message: &str) {
         .spawn();
 }
 
+/// Without Full Disk Access macOS hides some folders (Mail, Safari, other apps' data) and
+/// scans silently skip them. ~/Library/Safari is protected on every Mac, so it's the probe.
+pub fn has_full_disk_access() -> bool {
+    !matches!(
+        std::fs::read_dir(home().join("Library/Safari")),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Opens System Settings › Privacy & Security › Full Disk Access.
+pub fn open_full_disk_access_settings() {
+    let _ = Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .spawn();
+}
+
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }

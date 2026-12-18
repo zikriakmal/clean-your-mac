@@ -54,8 +54,8 @@ Free space stays visible in the macOS menu bar. Click it for the full disk summa
 
 ## Install
 
-1. Download `Clean-Your-Mac-macOS.zip` from the [latest release](https://github.com/zikriakmal/clean-your-mac/releases/latest) and unzip it.
-2. Move **Clean Your Mac.app** to `/Applications`.
+1. Download `Clean-Your-Mac-<version>.dmg` from the [latest release](https://github.com/zikriakmal/clean-your-mac/releases/latest) and open it. A `.zip` is there too.
+2. Drag **Clean Your Mac** onto **Applications**.
 3. The app is not signed with an Apple Developer ID. The first time you open it, **right-click → Open**, then choose **Open** again.
 
 Release builds are made for Apple Silicon Macs.
@@ -69,6 +69,7 @@ git clone https://github.com/zikriakmal/clean-your-mac.git
 cd clean-your-mac
 cargo run                 # run in development
 ./bundle.sh               # build target/Clean Your Mac.app
+scripts/dmg.sh            # then pack it into target/Clean-Your-Mac-<version>.dmg
 ```
 
 ## Tests
@@ -101,7 +102,7 @@ Pushing the tag starts [`.github/workflows/build.yml`](.github/workflows/build.y
 
 - checks that the tag matches the version in `Cargo.toml`
 - builds `Clean Your Mac.app` with that version
-- publishes a GitHub Release with the zipped app and notes generated from the commit messages
+- publishes a GitHub Release with a `.dmg` and a `.zip`. The description comes from [`.github/release-notes.md`](.github/release-notes.md), plus a "What's changed" list of the commit messages since the previous tag.
 
 Every other push and pull request runs the same checks and uploads the zipped app as a build artifact.
 

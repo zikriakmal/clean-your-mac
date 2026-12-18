@@ -93,7 +93,7 @@ fn duplicate_scan_lists_copies_and_trash_asks_first() {
             .query_by_label("Scan complete. Found 2 items.")
             .is_some()
     );
-    assert!(harness.query_by_label("1 selected · 10.0 B").is_some());
+    assert!(harness.query_by_label_contains("1 selected · ").is_some());
 
     // Move to Trash only opens a confirmation; Cancel leaves everything in place.
     harness.get_by_label("Move to Trash").click();

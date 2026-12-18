@@ -7,6 +7,7 @@ use crate::components::page_header::page_header;
 use crate::components::side_nav::{NavItem, SideNav};
 use crate::format::format_size;
 use crate::menu_bar::{MenuAction, MenuBar};
+use crate::pages::uninstaller::DetailClick;
 use crate::pages::{
     self,
     scan_controls::{ScanClick, Setting},
@@ -62,6 +63,11 @@ pub struct App {
     apps: Vec<Item>,
     app_filter: String,
     uninstall_app: Option<PathBuf>,
+    /// Whether that app is running, and when that was last checked.
+    app_running: bool,
+    app_running_at: f64,
+    /// Checked at launch and before every scan; a banner explains what's missed without it.
+    full_disk_access: bool,
     /// Set once the low-space notification was shown, until space recovers.
     low_space_warned: bool,
     status: String,
@@ -97,7 +103,10 @@ impl App {
             apps: vec![],
             app_filter: String::new(),
             uninstall_app: None,
+            app_running: false,
+            app_running_at: f64::NEG_INFINITY,
             low_space_warned: false,
+            full_disk_access: system::has_full_disk_access(),
             status: READY.into(),
             disk: DiskSpace::of_home(),
             trashed: 0,
@@ -133,6 +142,7 @@ impl App {
     }
 
     fn start_scan(&mut self) {
+        self.full_disk_access = system::has_full_disk_access();
         let cutoff = SystemTime::now() - Duration::from_secs(self.unused_days * SECS_PER_DAY);
         match self.tab {
             Tab::Smart => {
@@ -274,6 +284,14 @@ impl App {
                     selected.len(),
                     format_size(selected.iter().sum())
                 );
+                if let Some(app) = &self.uninstall_app
+                    && self.app_running
+                {
+                    message += &format!(
+                        "\n\n⚠ {} is still running. It keeps running from the Trash until you quit it.",
+                        uninstall::app_name(app)
+                    );
+                }
                 let lost = groups_with_every_copy_selected(&self.items);
                 if lost > 0 {
                     message += &format!(
@@ -414,15 +432,33 @@ impl App {
                 busy,
             ),
             Tab::Uninstall => {
-                if let Some(app) = &self.uninstall_app
-                    && pages::uninstaller::detail_header(ui, app, busy)
-                {
-                    self.uninstall_app = None;
-                    self.items.clear();
-                    self.status = READY.into();
+                if let Some(app) = self.uninstall_app.clone() {
+                    // `ps` is cheap but not free; once a second is plenty to notice a quit.
+                    if self.now - self.app_running_at >= 1.0 {
+                        self.app_running = uninstall::is_running(&app);
+                        self.app_running_at = self.now;
+                    }
+                    if self.app_running {
+                        ui.ctx().request_repaint_after(Duration::from_secs(1));
+                    }
+                    match pages::uninstaller::detail_header(ui, &app, self.app_running, busy) {
+                        Some(DetailClick::Back) => {
+                            self.uninstall_app = None;
+                            self.items.clear();
+                            self.status = READY.into();
+                        }
+                        Some(DetailClick::Quit) => uninstall::quit(&app),
+                        None => {}
+                    }
                 }
             }
             Tab::Smart | Tab::Caches | Tab::Logs => {}
+        }
+        if !self.full_disk_access
+            && tab != Tab::Disk
+            && pages::scan_controls::full_disk_access_banner(ui)
+        {
+            system::open_full_disk_access_settings();
         }
         let progress = self.pending_scan.as_ref().map(|s| s.progress.snapshot());
         pages::scan_controls::status(ui, progress, &self.status);

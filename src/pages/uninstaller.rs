@@ -93,14 +93,28 @@ fn app_row(ui: &mut egui::Ui, app: &Item) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// "All apps" back button and the chosen app's name above its leftovers. Returns true on Back.
-pub fn detail_header(ui: &mut egui::Ui, app: &Path, busy: bool) -> bool {
-    let mut back = false;
+pub enum DetailClick {
+    Back,
+    Quit,
+}
+
+/// "All apps" back button and the chosen app's name above its leftovers, plus a warning with
+/// Quit while the app runs (trashing a running app leaves it running, recreating its files).
+pub fn detail_header(
+    ui: &mut egui::Ui,
+    app: &Path,
+    running: bool,
+    busy: bool,
+) -> Option<DetailClick> {
+    let mut click = None;
     ui.horizontal(|ui| {
-        back = Button::secondary("All apps")
+        if Button::secondary("All apps")
             .icon(icon::ARROW_LEFT)
             .enabled(!busy)
-            .show(ui);
+            .show(ui)
+        {
+            click = Some(DetailClick::Back);
+        }
         ui.add_space(8.0);
         ui.label(
             RichText::new(app_name(app))
@@ -110,5 +124,26 @@ pub fn detail_header(ui: &mut egui::Ui, app: &Path, busy: bool) -> bool {
         );
     });
     ui.add_space(12.0);
-    back
+    if running {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::WARNING).size(18.0).color(theme::WARN));
+                ui.label(
+                    RichText::new(format!(
+                        "{} is running. Quit it first, or it keeps running and may recreate its files.",
+                        app_name(app)
+                    ))
+                    .color(theme::TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Button::secondary("Quit App").icon(icon::POWER).show(ui) {
+                        click = Some(DetailClick::Quit);
+                    }
+                });
+            });
+        });
+        ui.add_space(12.0);
+    }
+    click
 }

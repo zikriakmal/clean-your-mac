@@ -84,6 +84,37 @@ pub fn folder_options(
     ui.add_space(14.0);
 }
 
+/// Shown while the app lacks Full Disk Access. Returns true when Open Settings is clicked.
+pub fn full_disk_access_banner(ui: &mut egui::Ui) -> bool {
+    let mut clicked = false;
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::LOCK_KEY).size(18.0).color(theme::WARN));
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Full Disk Access is off")
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "macOS hides some folders, so scans skip them and sizes may be low. \
+                         Turn on Clean Your Mac in Settings, then reopen the app.",
+                    )
+                    .small()
+                    .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clicked = Button::secondary("Open Settings").icon(icon::GEAR).show(ui);
+            });
+        });
+    });
+    ui.add_space(12.0);
+    clicked
+}
+
 /// Progress bar while scanning, otherwise the last status message.
 pub fn status(ui: &mut egui::Ui, progress: Option<ProgressSnapshot>, status: &str) {
     match progress {
