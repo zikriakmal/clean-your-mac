@@ -17,20 +17,27 @@ use crate::system::{self, DiskSpace};
 use crate::tab::Tab;
 use crate::theme;
 use crate::uninstall;
+use crate::update;
 use eframe::egui::{self, Frame};
 use egui_phosphor::regular as icon;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const READY: &str = "Run a scan to see what can be cleaned.";
 const SECS_PER_DAY: u64 = 86_400;
 /// Below this window width the sidebar shows icons only.
 const COMPACT_WIDTH: f32 = 860.0;
+/// Height of the transparent title bar. It still takes the clicks (for dragging and the
+/// traffic lights), so content starts below it.
+const TITLE_BAR: i8 = 28;
 /// How often the menu bar's disk numbers are re-read.
 const MENU_BAR_REFRESH_SECS: f64 = 60.0;
+/// The app can stay open for days in the menu bar, so look for a new release daily.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A destructive action waiting for the user to confirm it.
 #[derive(Clone, Copy)]
@@ -63,6 +70,9 @@ pub struct App {
     apps: Vec<Item>,
     app_filter: String,
     uninstall_app: Option<PathBuf>,
+    app_icons: HashMap<PathBuf, egui::TextureHandle>,
+    /// Icons being drawn on a background thread.
+    icon_loader: Option<Receiver<Vec<(PathBuf, egui::ColorImage)>>>,
     /// Whether that app is running, and when that was last checked.
     app_running: bool,
     app_running_at: f64,
@@ -84,7 +94,14 @@ pub struct App {
     menu_bar: Option<MenuBar>,
     /// What the menu bar shows now, and when the disk was last read for it.
     menu_bar_shown: Option<(Option<DiskSpace>, u64)>,
-    disk_read_at: f64,
+    /// Wall clock: egui's clock stops while the window is minimized.
+    disk_read_at: Instant,
+    /// A newer release's version, once found.
+    update: Option<String>,
+    update_check: Option<Receiver<Option<String>>>,
+    update_checked_at: Option<Instant>,
+    /// Set by the menu bar's Quit, so closing really quits instead of minimizing.
+    quitting: bool,
     #[cfg(debug_assertions)]
     shot: Option<crate::devshot::Shot>,
 }
@@ -103,6 +120,8 @@ impl App {
             apps: vec![],
             app_filter: String::new(),
             uninstall_app: None,
+            app_icons: HashMap::new(),
+            icon_loader: None,
             app_running: false,
             app_running_at: f64::NEG_INFINITY,
             low_space_warned: false,
@@ -117,10 +136,40 @@ impl App {
             logo,
             menu_bar,
             menu_bar_shown: None,
-            disk_read_at: 0.0,
+            disk_read_at: Instant::now(),
+            update: None,
+            update_check: None,
+            update_checked_at: None,
+            quitting: false,
             #[cfg(debug_assertions)]
             shot: crate::devshot::Shot::from_env(),
         }
+    }
+}
+
+/// Settings kept between launches (eframe saves them, and the window size, on quit and every 30 s).
+impl App {
+    pub fn restore(&mut self, storage: &dyn eframe::Storage) {
+        let number = |key| storage.get_string(key).and_then(|v| v.parse().ok());
+        for (key, value) in [
+            ("folder", &mut self.folder),
+            ("projects_folder", &mut self.projects_folder),
+            ("large_folder", &mut self.large_folder),
+        ] {
+            if let Some(saved) = storage.get_string(key) {
+                *value = saved;
+            }
+        }
+        self.unused_days = number("unused_days").unwrap_or(self.unused_days);
+        self.large_min_mb = number("large_min_mb").unwrap_or(self.large_min_mb);
+    }
+
+    fn store(&self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("folder", self.folder.clone());
+        storage.set_string("projects_folder", self.projects_folder.clone());
+        storage.set_string("large_folder", self.large_folder.clone());
+        storage.set_string("unused_days", self.unused_days.to_string());
+        storage.set_string("large_min_mb", self.large_min_mb.to_string());
     }
 }
 
@@ -212,6 +261,16 @@ impl App {
         match pending.result.try_recv() {
             Ok(apps) if self.tab == Tab::Uninstall && self.uninstall_app.is_none() => {
                 self.status = format!("{} apps. Click one to see what it left behind.", apps.len());
+                let missing: Vec<PathBuf> = apps
+                    .iter()
+                    .map(|a| a.path.clone())
+                    .filter(|p| !self.app_icons.contains_key(p))
+                    .collect();
+                if !missing.is_empty() {
+                    let (send, receive) = mpsc::channel();
+                    thread::spawn(move || send.send(uninstall::app_icons(&missing)));
+                    self.icon_loader = Some(receive);
+                }
                 self.apps = apps;
                 self.results_since = self.now;
                 self.pending_scan = None;
@@ -319,7 +378,58 @@ impl App {
         }
     }
 
-    /// Keeps the menu bar's numbers fresh, warns when space runs low, and handles its items.
+    /// Turns icons drawn in the background into textures.
+    fn check_icons_loaded(&mut self, ctx: &egui::Context) {
+        let Some(loader) = &self.icon_loader else {
+            return;
+        };
+        match loader.try_recv() {
+            Ok(icons) => {
+                for (path, image) in icons {
+                    let texture = ctx.load_texture(
+                        path.to_string_lossy(),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.app_icons.insert(path, texture);
+                }
+                self.icon_loader = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(mpsc::TryRecvError::Disconnected) => self.icon_loader = None,
+        }
+    }
+
+    /// Looks for a newer release at launch and then daily, off the UI thread.
+    fn check_for_update(&mut self, ctx: &egui::Context) {
+        if let Some(check) = &self.update_check
+            && let Ok(found) = check.try_recv()
+        {
+            if let Some(version) = &found
+                && let Some(menu_bar) = &mut self.menu_bar
+            {
+                menu_bar.show_update(version);
+            }
+            self.update = found.or(self.update.take());
+            self.update_check = None;
+        }
+        if self
+            .update_checked_at
+            .is_none_or(|at| at.elapsed() >= UPDATE_CHECK_EVERY)
+        {
+            let (send, receive) = mpsc::channel();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = send.send(update::newer_release());
+                ctx.request_repaint();
+            });
+            self.update_check = Some(receive);
+            self.update_checked_at = Some(Instant::now());
+        }
+    }
+
+    /// Keeps the menu bar's numbers fresh, warns when space runs low, checks for updates, and
+    /// handles the menu's items. Runs from `logic`, so also while the window is minimized.
     fn drive_menu_bar(&mut self, ctx: &egui::Context) {
         let Some(action) = self.menu_bar.as_ref().map(MenuBar::poll) else {
             return;
@@ -333,13 +443,24 @@ impl App {
                     self.start_scan();
                 }
             }
-            Some(MenuAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(MenuAction::ToggleOpenAtLogin) => {
+                let _ = system::set_open_at_login(!system::opens_at_login());
+                if let Some(menu_bar) = &self.menu_bar {
+                    menu_bar.set_open_at_login(system::opens_at_login());
+                }
+            }
+            Some(MenuAction::Update) => ctx.open_url(egui::OpenUrl::new_tab(update::RELEASES_URL)),
+            Some(MenuAction::Quit) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             None => {}
         }
-        if self.now - self.disk_read_at >= MENU_BAR_REFRESH_SECS {
+        if self.disk_read_at.elapsed().as_secs_f64() >= MENU_BAR_REFRESH_SECS {
             self.disk = DiskSpace::of_home();
-            self.disk_read_at = self.now;
+            self.disk_read_at = Instant::now();
         }
+        self.check_for_update(ctx);
         if let Some(disk) = self.disk
             && system::low_space_alert(disk.available, &mut self.low_space_warned)
         {
@@ -358,7 +479,6 @@ impl App {
             menu_bar.update(self.disk, self.trashed);
             self.menu_bar_shown = shown;
         }
-        // shortcut: macOS may skip repaints for a hidden window, so numbers can lag then; fine for a summary.
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(MENU_BAR_REFRESH_SECS));
     }
 
@@ -467,9 +587,12 @@ impl App {
             if !self.apps.is_empty() {
                 let apps = entrance(ui.ctx(), self.results_since);
                 ui.multiply_opacity(apps);
-                if let Some(app) =
-                    pages::uninstaller::app_list(ui, &self.apps, &mut self.app_filter)
-                    && !busy
+                if let Some(app) = pages::uninstaller::app_list(
+                    ui,
+                    &self.apps,
+                    &self.app_icons,
+                    &mut self.app_filter,
+                ) && !busy
                 {
                     self.uninstall_app = Some(app);
                     self.start_scan();
@@ -506,10 +629,28 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs before every frame and also while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // With the menu bar item, closing the window keeps the app running (in the Dock, so its
+        // icon brings the window back). ⌘Q and the menu's Quit still quit.
+        if self.menu_bar.is_some()
+            && !self.quitting
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        self.drive_menu_bar(ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.store(storage);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.now = ui.ctx().input(|i| i.time);
         self.check_scan_finished(ui.ctx());
-        self.drive_menu_bar(ui.ctx());
+        self.check_icons_loaded(ui.ctx());
         #[cfg(debug_assertions)]
         self.drive_screenshot(ui.ctx());
         let busy = self.is_scanning();
@@ -519,11 +660,13 @@ impl eframe::App for App {
         egui::Panel::left("nav")
             .exact_size(if compact { 68.0 } else { 210.0 })
             .resizable(false)
-            .frame(
-                Frame::new()
-                    .fill(theme::SIDEBAR)
-                    .inner_margin(if compact { 10 } else { 16 }),
-            )
+            .frame(Frame::new().fill(theme::SIDEBAR).inner_margin({
+                let side = if compact { 10 } else { 16 };
+                egui::Margin {
+                    top: side + TITLE_BAR,
+                    ..egui::Margin::same(side)
+                }
+            }))
             .show(ui, |ui| {
                 let items = Tab::ALL.map(|t| NavItem {
                     icon: t.icon(),
@@ -534,6 +677,7 @@ impl eframe::App for App {
                     title: "Clean Your Mac",
                     subtitle: "Free up disk space",
                     version: concat!("v", env!("CARGO_PKG_VERSION")),
+                    update: self.update.as_deref().map(|v| (v, update::RELEASES_URL)),
                     logo: self.logo.as_ref(),
                     items: &items,
                     selected: Tab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0),
@@ -562,11 +706,19 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(theme::BACKGROUND).inner_margin(margin))
+            .frame(
+                Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(egui::Margin {
+                        top: margin + TITLE_BAR,
+                        ..egui::Margin::same(margin)
+                    }),
+            )
             .show(ui, |ui| {
                 // Same top-to-bottom lightening as the icon's background.
                 let painter = ui.ctx().layer_painter(ui.layer_id());
                 let rect = ui.max_rect().expand(margin as f32);
+                let rect = rect.with_min_y(rect.min.y - f32::from(TITLE_BAR));
                 vertical_gradient(&painter, rect, theme::BACKGROUND_TOP, theme::BACKGROUND);
                 self.main_area(ui, busy)
             });

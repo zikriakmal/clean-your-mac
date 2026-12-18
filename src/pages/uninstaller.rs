@@ -8,12 +8,19 @@ use crate::theme;
 use crate::uninstall::app_name;
 use eframe::egui::{self, Color32, RichText};
 use egui_phosphor::regular as icon;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const ROW_HEIGHT: f32 = 44.0;
 
 /// Search box plus the app list, biggest first. Returns the app that was clicked.
-pub fn app_list(ui: &mut egui::Ui, apps: &[Item], filter: &mut String) -> Option<PathBuf> {
+/// `icons` fill in as macOS draws them; apps without one yet show a package glyph.
+pub fn app_list(
+    ui: &mut egui::Ui,
+    apps: &[Item],
+    icons: &HashMap<PathBuf, egui::TextureHandle>,
+    filter: &mut String,
+) -> Option<PathBuf> {
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon::MAGNIFYING_GLASS).color(theme::MUTED));
         ui.add(
@@ -38,7 +45,7 @@ pub fn app_list(ui: &mut egui::Ui, apps: &[Item], filter: &mut String) -> Option
             |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for app in &shown[range] {
-                    if app_row(ui, app).clicked() {
+                    if app_row(ui, app, icons.get(&app.path)).clicked() {
                         clicked = Some(app.path.clone());
                     }
                 }
@@ -49,7 +56,7 @@ pub fn app_list(ui: &mut egui::Ui, apps: &[Item], filter: &mut String) -> Option
 }
 
 /// Name on the left, size and a chevron on the right; the whole row is clickable.
-fn app_row(ui: &mut egui::Ui, app: &Item) -> egui::Response {
+fn app_row(ui: &mut egui::Ui, app: &Item, icon: Option<&egui::TextureHandle>) -> egui::Response {
     let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let name = app_name(&app.path);
@@ -59,16 +66,26 @@ fn app_row(ui: &mut egui::Ui, app: &Item) -> egui::Response {
         let painter = ui.painter();
         let font = egui::FontId::proportional;
         painter.rect_filled(rect, 8, Color32::from_white_alpha((14.0 * hover) as u8));
-        let left = rect.left_center() + egui::vec2(14.0, 0.0);
+        let left = rect.left_center() + egui::vec2(10.0, 0.0);
+        match icon {
+            Some(texture) => {
+                let square =
+                    egui::Rect::from_min_size(left - egui::vec2(0.0, 13.0), egui::vec2(26.0, 26.0));
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                painter.image(texture.id(), square, uv, Color32::WHITE);
+            }
+            None => {
+                painter.text(
+                    left + egui::vec2(4.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    icon::PACKAGE,
+                    font(18.0),
+                    theme::ACCENT,
+                );
+            }
+        }
         painter.text(
-            left,
-            egui::Align2::LEFT_CENTER,
-            icon::PACKAGE,
-            font(18.0),
-            theme::ACCENT,
-        );
-        painter.text(
-            left + egui::vec2(30.0, 0.0),
+            left + egui::vec2(36.0, 0.0),
             egui::Align2::LEFT_CENTER,
             &name,
             font(15.0),

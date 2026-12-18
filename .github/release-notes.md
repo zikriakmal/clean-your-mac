@@ -7,7 +7,7 @@ Clean Your Mac {{VERSION}} — a small, fast, open-source app that finds what's 
 3. The first time, **right-click the app → Open**, then **Open** again. The app isn't signed with an Apple Developer ID yet, so macOS asks once.
 4. Optional: turn on **Full Disk Access** (System Settings › Privacy & Security) so scans can see every folder.
 
-Requires an Apple Silicon Mac.
+Runs natively on both Apple Silicon and Intel Macs.
 
 ## What it does
 

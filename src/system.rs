@@ -53,6 +53,47 @@ pub fn open_full_disk_access_settings() {
         .spawn();
 }
 
+/// LaunchAgent that starts the app (minimized) at login. A plain file: no permission prompt.
+fn login_agent() -> PathBuf {
+    home().join("Library/LaunchAgents/local.clean-your-mac.plist")
+}
+
+pub fn opens_at_login() -> bool {
+    login_agent().exists()
+}
+
+// shortcut: points at the app's current path; moving the app afterwards needs the option toggled again.
+pub fn set_open_at_login(on: bool) -> std::io::Result<()> {
+    let agent = login_agent();
+    if !on {
+        return match std::fs::remove_file(&agent) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    let exe = std::env::current_exe()?
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;");
+    std::fs::create_dir_all(agent.parent().unwrap_or(&agent))?;
+    std::fs::write(
+        &agent,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>local.clean-your-mac</string>
+<key>ProgramArguments</key><array><string>{exe}</string><string>{}</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+"#,
+            START_HIDDEN
+        ),
+    )
+}
+
+/// Argument the login item passes, so the app starts in the Dock instead of over your desktop.
+pub const START_HIDDEN: &str = "--hidden";
+
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }

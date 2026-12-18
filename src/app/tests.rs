@@ -210,3 +210,39 @@ fn uninstaller_lists_apps_then_shows_leftovers() {
     assert!(harness.state().uninstall_app.is_none());
     assert!(harness.state().items.is_empty());
 }
+
+#[test]
+fn settings_survive_a_restart() {
+    #[derive(Default)]
+    struct Memory(std::collections::HashMap<String, String>);
+    impl eframe::Storage for Memory {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let mut before = App::new(None, None);
+    before.folder = "/tmp/a".into();
+    before.unused_days = 30;
+    before.large_min_mb = 2000;
+    let mut storage = Memory::default();
+    before.store(&mut storage);
+
+    let mut after = App::new(None, None);
+    after.restore(&storage);
+    assert_eq!(after.folder, "/tmp/a");
+    assert_eq!((after.unused_days, after.large_min_mb), (30, 2000));
+    assert_eq!(after.large_folder, before.large_folder);
+
+    // A damaged value falls back to the default instead of failing.
+    eframe::Storage::set_string(&mut storage, "unused_days", "soon".into());
+    after.restore(&storage);
+    assert_eq!(after.unused_days, 30);
+}

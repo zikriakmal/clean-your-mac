@@ -1,21 +1,25 @@
 //! Item in the macOS menu bar (top right): shows free space, and a disk summary when clicked.
 
 use crate::format::format_size;
-use crate::system::{DiskSpace, LOW_SPACE};
+use crate::system::{self, DiskSpace, LOW_SPACE};
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 pub struct MenuBar {
     // Kept alive: dropping it removes the item from the menu bar.
     tray: TrayIcon,
+    menu: Menu,
     used: MenuItem,
     free: MenuItem,
     total: MenuItem,
     trashed: MenuItem,
     open: MenuItem,
     smart_scan: MenuItem,
+    open_at_login: CheckMenuItem,
+    /// Added to the menu once a newer release is found.
+    update: Option<MenuItem>,
     quit: MenuItem,
     clicks: Receiver<MenuEvent>,
 }
@@ -24,6 +28,8 @@ pub struct MenuBar {
 pub enum MenuAction {
     Open,
     SmartScan,
+    ToggleOpenAtLogin,
+    Update,
     Quit,
 }
 
@@ -36,6 +42,8 @@ impl MenuBar {
         let trashed = MenuItem::new("", false, None);
         let open = MenuItem::new("Open Clean Your Mac", true, None);
         let smart_scan = MenuItem::new("Smart Scan…", true, None);
+        let open_at_login =
+            CheckMenuItem::new("Open at Login", true, system::opens_at_login(), None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::with_items(&[
             &used,
@@ -45,12 +53,14 @@ impl MenuBar {
             &PredefinedMenuItem::separator(),
             &open,
             &smart_scan,
+            &open_at_login,
+            &PredefinedMenuItem::separator(),
             &quit,
         ])
         .ok()?;
         let icon = Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height).ok();
         let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_icon(icon?)
             .with_tooltip("Clean Your Mac")
             .build()
@@ -66,12 +76,15 @@ impl MenuBar {
 
         Some(Self {
             tray,
+            menu,
             used,
             free,
             total,
             trashed,
             open,
             smart_scan,
+            open_at_login,
+            update: None,
             quit,
             clicks,
         })
@@ -106,6 +119,22 @@ impl MenuBar {
     }
 
     /// The next menu click not handled yet, if any.
+    /// Shows the real login-item state (the click toggles the checkmark even if saving failed).
+    pub fn set_open_at_login(&self, on: bool) {
+        self.open_at_login.set_checked(on);
+    }
+
+    /// Adds "Update available: vX" above Open, once.
+    pub fn show_update(&mut self, version: &str) {
+        if self.update.is_none() {
+            let item = MenuItem::new(format!("Update available: v{version}…"), true, None);
+            // Index 5: after the four summary lines and their separator.
+            if self.menu.insert(&item, 5).is_ok() {
+                self.update = Some(item);
+            }
+        }
+    }
+
     pub fn poll(&self) -> Option<MenuAction> {
         while let Ok(event) = self.clicks.try_recv() {
             if event.id() == self.open.id() {
@@ -113,6 +142,12 @@ impl MenuBar {
             }
             if event.id() == self.smart_scan.id() {
                 return Some(MenuAction::SmartScan);
+            }
+            if event.id() == self.open_at_login.id() {
+                return Some(MenuAction::ToggleOpenAtLogin);
+            }
+            if self.update.as_ref().is_some_and(|u| event.id() == u.id()) {
+                return Some(MenuAction::Update);
             }
             if event.id() == self.quit.id() {
                 return Some(MenuAction::Quit);

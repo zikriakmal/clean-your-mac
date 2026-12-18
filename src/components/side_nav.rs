@@ -20,6 +20,8 @@ pub struct SideNav<'a> {
     pub subtitle: &'a str,
     /// Shown under the subtitle, e.g. "v0.2.0".
     pub version: &'a str,
+    /// A newer release ("0.2.0") and its download page, shown as a link under the version.
+    pub update: Option<(&'a str, &'a str)>,
     pub logo: Option<&'a egui::TextureHandle>,
     pub items: &'a [NavItem<'a>],
     pub selected: usize,
@@ -98,6 +100,13 @@ impl SideNav<'_> {
             ui.vertical_centered(|ui| {
                 logo(ui);
                 ui.label(version);
+                if let Some((latest, url)) = self.update {
+                    ui.hyperlink_to(
+                        RichText::new(egui_phosphor::regular::ARROW_CIRCLE_UP).size(16.0),
+                        url,
+                    )
+                    .on_hover_text(format!("Version {latest} is available"));
+                }
             });
         } else {
             ui.horizontal(|ui| {
@@ -114,6 +123,14 @@ impl SideNav<'_> {
                     );
                     ui.label(RichText::new(self.subtitle).small().color(theme::MUTED));
                     ui.label(version);
+                    if let Some((latest, url)) = self.update {
+                        ui.hyperlink_to(
+                            RichText::new(format!("v{latest} available"))
+                                .size(10.0)
+                                .color(theme::ACCENT),
+                            url,
+                        );
+                    }
                 });
             });
         }

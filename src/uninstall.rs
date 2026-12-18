@@ -2,6 +2,7 @@
 
 use crate::scan::{Item, Progress, measure_each};
 use crate::system::home;
+use eframe::egui;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +41,50 @@ fn is_protected(path: &Path) -> bool {
     fs::symlink_metadata(path).map_or(true, |m| {
         m.is_symlink() || m.st_flags() & SF_RESTRICTED != 0
     })
+}
+
+/// Asks macOS (NSWorkspace) to draw each app's icon, the way Finder shows it, at 64 px.
+/// One osascript run for all apps, about 0.3 s for 30.
+pub fn app_icons(apps: &[PathBuf]) -> Vec<(PathBuf, egui::ColorImage)> {
+    const SCRIPT: &str = r#"
+ObjC.import('AppKit');
+function run(argv) {
+    const dir = argv[0], px = 64;
+    for (let i = 1; i < argv.length; i++) {
+        const icon = $.NSWorkspace.sharedWorkspace.iconForFile(argv[i]);
+        const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, px, px, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+        $.NSGraphicsContext.saveGraphicsState;
+        $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+        icon.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, px, px), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1);
+        $.NSGraphicsContext.restoreGraphicsState;
+        rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()).writeToFileAtomically(dir + '/' + i + '.png', true);
+    }
+}"#;
+    let dir = std::env::temp_dir().join(format!("cym-icons-{}", std::process::id()));
+    if fs::create_dir_all(&dir).is_err() {
+        return vec![];
+    }
+    let _ = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", SCRIPT])
+        .arg(&dir)
+        .args(apps)
+        .output();
+    let icons = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, app)| {
+            let png = image::open(dir.join(format!("{}.png", i + 1)))
+                .ok()?
+                .to_rgba8();
+            let size = [png.width() as usize, png.height() as usize];
+            Some((
+                app.clone(),
+                egui::ColorImage::from_rgba_unmultiplied(size, &png),
+            ))
+        })
+        .collect();
+    let _ = fs::remove_dir_all(&dir);
+    icons
 }
 
 /// "Visual Studio Code" for /Applications/Visual Studio Code.app.
@@ -142,6 +187,15 @@ mod tests {
             assert!(!is_leftover(entry, id, "Slack"), "{entry}");
         }
         assert!(!is_leftover("com.x.y", None, "Slack"));
+    }
+
+    #[test]
+    fn draws_app_icons() {
+        let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
+        let icons = app_icons(&[finder.clone(), PathBuf::from("/nope.app")]);
+        // A missing path still gets macOS's generic icon; what matters is size and order.
+        assert_eq!(icons[0].0, finder);
+        assert_eq!(icons[0].1.resolution(), [64, 64]);
     }
 
     #[test]

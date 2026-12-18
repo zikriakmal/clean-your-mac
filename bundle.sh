@@ -3,10 +3,15 @@
 set -e
 # The app version comes from Cargo.toml unless VERSION is set.
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
-cargo build --release
+# One universal binary that runs natively on Apple Silicon and Intel Macs.
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
 APP="target/Clean Your Mac.app/Contents"
 mkdir -p "$APP/MacOS" "$APP/Resources"
-cp target/release/mac-cleaner "$APP/MacOS/"
+lipo -create -output "$APP/MacOS/mac-cleaner" \
+    target/aarch64-apple-darwin/release/mac-cleaner \
+    target/x86_64-apple-darwin/release/mac-cleaner
 cp assets/AppIcon.icns "$APP/Resources/"
 cat > "$APP/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

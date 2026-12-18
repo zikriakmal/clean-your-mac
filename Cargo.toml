@@ -1,10 +1,10 @@
 [package]
 name = "mac-cleaner"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
-eframe = "0.38.1"
+eframe = { version = "0.38.1", features = ["persistence"] }
 egui-phosphor = "0.15.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.18.0"
