@@ -37,6 +37,14 @@
 | --- | --- |
 | ![Duplicates](docs/screenshots/duplicates.png) | ![Compact layout](docs/screenshots/compact.png) |
 
+### Menu bar mini summary
+
+Free space stays visible in the macOS menu bar. Click it for the full disk summary.
+
+<p align="center">
+  <img src="docs/screenshots/menu-bar.png" width="420" alt="Clean Your Mac menu bar summary">
+</p>
+
 ## Install
 
 1. Download `Clean-Your-Mac-macOS.zip` from the [latest release](https://github.com/zikriakmal/clean-your-mac/releases/latest) and unzip it.
