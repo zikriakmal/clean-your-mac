@@ -1,0 +1,171 @@
+//! UI tests: drive the real app headlessly through its accessibility tree, like a user would.
+
+use super::*;
+use egui::accesskit::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use std::fs;
+
+fn harness() -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .build_eframe(|cc| {
+            theme::apply(&cc.egui_ctx);
+            App::new(None, None)
+        })
+}
+
+/// Steps frames until the background scan finishes (or panics after ~10 s).
+fn wait_for_scan(harness: &mut Harness<'_, App>) {
+    for _ in 0..1000 {
+        harness.step();
+        if !harness.state().is_scanning() {
+            harness.run_steps(30); // let the entrance animations settle
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("scan did not finish");
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("cym-ui-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn sidebar_switches_pages() {
+    let mut harness = harness();
+    harness.run_steps(30);
+    assert!(harness.state().tab == Tab::Smart, "opens on Smart Scan");
+
+    harness
+        .get_by_role_and_label(Role::Tab, "App Caches")
+        .click();
+    harness.run_steps(30);
+    assert!(
+        harness
+            .query_by_label_contains("~/Library/Caches")
+            .is_some()
+    );
+
+    harness
+        .get_by_role_and_label(Role::Tab, "Duplicates")
+        .click();
+    harness.run_steps(30);
+    assert!(harness.state().tab == Tab::Duplicates);
+    assert!(
+        harness
+            .query_by_label_contains("identical contents")
+            .is_some()
+    );
+    assert!(harness.query_by_label("Browse…").is_some());
+
+    harness
+        .get_by_role_and_label(Role::Tab, "Disk Overview")
+        .click();
+    harness.run_steps(30);
+    assert!(harness.query_by_label("Empty Trash").is_some());
+}
+
+#[test]
+fn duplicate_scan_lists_copies_and_trash_asks_first() {
+    let dir = temp_dir("dupes");
+    fs::write(dir.join("a.txt"), "same bytes").unwrap();
+    fs::write(dir.join("b.txt"), "same bytes").unwrap();
+    fs::write(dir.join("other.txt"), "different!").unwrap();
+
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::Tab, "Duplicates")
+        .click();
+    harness.run_steps(5);
+    harness.state_mut().folder = dir.to_string_lossy().into();
+    harness.get_by_label("Scan").click();
+    harness.step();
+    assert!(harness.state().is_scanning());
+    wait_for_scan(&mut harness);
+
+    assert!(
+        harness
+            .query_by_label("Scan complete. Found 2 items.")
+            .is_some()
+    );
+    assert!(harness.query_by_label("1 selected · 10.0 B").is_some());
+
+    // Move to Trash only opens a confirmation; Cancel leaves everything in place.
+    harness.get_by_label("Move to Trash").click();
+    harness.run_steps(10);
+    assert!(harness.query_by_label("Move to Trash?").is_some());
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(10);
+    assert!(harness.query_by_label("Move to Trash?").is_none());
+    assert_eq!(harness.state().items.len(), 2);
+    assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cancel_button_stops_a_running_scan() {
+    let mut harness = harness();
+    harness.run_steps(5);
+    // A scan that only ends when cancelled, so the test doesn't race a real one.
+    harness.state_mut().scan_in_background(|progress| {
+        while !progress.is_cancelled() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        vec![]
+    });
+    harness.step();
+    assert!(harness.query_by_label("Scan").is_none());
+
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(5);
+    assert!(!harness.state().is_scanning());
+    assert!(harness.query_by_label("Scan cancelled.").is_some());
+    assert!(harness.query_by_label("Scan").is_some());
+}
+
+#[test]
+fn empty_trash_asks_first() {
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::Tab, "Disk Overview")
+        .click();
+    harness.run_steps(30);
+    harness.get_by_label("Empty Trash").click();
+    harness.run_steps(10);
+    assert!(harness.query_by_label("Empty Trash?").is_some());
+    harness.get_by_label("Cancel").click(); // never actually empties the Trash
+    harness.run_steps(10);
+    assert!(harness.query_by_label("Empty Trash?").is_none());
+}
+
+#[test]
+fn smart_scan_shows_a_card_per_category() {
+    let item = |name: &str, size, category, selected| Item {
+        path: PathBuf::from("/tmp").join(name),
+        size,
+        is_dir: false,
+        selected,
+        group: None,
+        category,
+    };
+    let mut harness = harness();
+    harness.state_mut().items = vec![
+        item("Google", 3000, scan::CACHES, true),
+        item("old.dmg", 500, scan::OLD_DOWNLOADS, false),
+    ];
+    harness.run_steps(30);
+
+    for label in ["CACHES", "LOGS", "DUPLICATES", "OLD DOWNLOADS"] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "missing card {label}"
+        );
+    }
+    assert!(harness.query_by_label("1 selected · 2.9 KB").is_some());
+}

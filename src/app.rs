@@ -71,7 +71,7 @@ pub struct App {
 impl App {
     pub fn new(logo: Option<egui::TextureHandle>, menu_bar: Option<MenuBar>) -> Self {
         Self {
-            tab: Tab::Caches,
+            tab: Tab::Smart,
             items: vec![],
             pending_scan: None,
             folder: system::home().join("Downloads").to_string_lossy().into(),
@@ -108,7 +108,12 @@ impl App {
     }
 
     fn start_scan(&mut self) {
+        let cutoff = SystemTime::now() - Duration::from_secs(self.unused_days * SECS_PER_DAY);
         match self.tab {
+            Tab::Smart => {
+                let downloads = system::home().join("Downloads");
+                self.scan_in_background(move |p| scan::smart_scan(&downloads, cutoff, p));
+            }
             Tab::Caches => self.scan_in_background(scan::app_caches),
             Tab::Logs => self.scan_in_background(scan::logs),
             Tab::Disk => self.scan_in_background(scan::main_folders),
@@ -118,8 +123,6 @@ impl App {
             }
             Tab::Unused => {
                 let folder = PathBuf::from(&self.folder);
-                let cutoff =
-                    SystemTime::now() - Duration::from_secs(self.unused_days * SECS_PER_DAY);
                 self.scan_in_background(move |p| scan::unused_files(&folder, cutoff, p));
             }
         }
@@ -329,7 +332,7 @@ impl App {
             Tab::Duplicates => {
                 pages::scan_controls::folder_options(ui, &mut self.folder, None, busy)
             }
-            Tab::Caches | Tab::Logs => {}
+            Tab::Smart | Tab::Caches | Tab::Logs => {}
         }
         let progress = self.pending_scan.as_ref().map(|s| s.progress.snapshot());
         pages::scan_controls::status(ui, progress, &self.status);
@@ -352,7 +355,11 @@ impl App {
         if tab == Tab::Disk {
             pages::disk::breakdown(ui, &self.items, self.disk, results);
         } else {
-            pages::cleanup::summary(ui, &self.items, results);
+            if tab == Tab::Smart {
+                pages::cleanup::smart_summary(ui, &self.items, results);
+            } else {
+                pages::cleanup::summary(ui, &self.items, results);
+            }
             pages::cleanup::list(ui, &mut self.items);
         }
     }
@@ -439,3 +446,6 @@ fn groups_with_every_copy_selected(items: &[Item]) -> usize {
     }
     all_selected.values().filter(|&&all| all).count()
 }
+
+#[cfg(test)]
+mod tests;

@@ -15,10 +15,11 @@
   <a href="#build-from-source">Build from source</a>
 </p>
 
-![Disk Overview](docs/screenshots/disk-overview.png)
+![Smart Scan](docs/screenshots/smart-scan.png)
 
 ## Features
 
+- **Smart Scan.** One click scans caches, logs, duplicates and old files in Downloads. You get a card per category and one list to review. Caches and logs are pre-selected because they're safe to remove; your own files are not.
 - **Disk Overview.** See how full your disk is and which folders (Library, Applications, Downloads, Movies…) take the most space.
 - **App Caches.** Lists everything in `~/Library/Caches` by size. Apps rebuild their caches, so these are safe to remove.
 - **Logs.** Finds old log folders in `~/Library/Logs`.
@@ -29,13 +30,15 @@
 - **Live progress.** Every scan shows a percentage and can be cancelled at any time.
 - **Show in Finder.** Right-click any file or folder.
 
-| App Caches | Unused Files |
+| Disk Overview | App Caches |
 | --- | --- |
-| ![App Caches](docs/screenshots/app-caches.png) | ![Unused Files](docs/screenshots/unused-files.png) |
+| ![Disk Overview](docs/screenshots/disk-overview.png) | ![App Caches](docs/screenshots/app-caches.png) |
 
-| Duplicates | Compact window |
+| Unused Files | Duplicates |
 | --- | --- |
-| ![Duplicates](docs/screenshots/duplicates.png) | ![Compact layout](docs/screenshots/compact.png) |
+| ![Unused Files](docs/screenshots/unused-files.png) | ![Duplicates](docs/screenshots/duplicates.png) |
+
+<p align="center"><img src="docs/screenshots/compact.png" width="480" alt="Compact layout"><br><sub>Narrow windows switch to an icon-only sidebar.</sub></p>
 
 ### Menu bar mini summary
 
@@ -64,6 +67,17 @@ cargo run                 # run in development
 ./bundle.sh               # build target/Clean Your Mac.app
 ```
 
+## Tests
+
+```sh
+cargo test
+```
+
+- **Scan tests** (`src/scan.rs`) run each scan on temporary folders: unused files, duplicates, Smart Scan and cancelling.
+- **UI tests** (`src/app/tests.rs`) use [egui_kittest](https://crates.io/crates/egui_kittest) to drive the real app headlessly through its accessibility tree. They click sidebar items, run a scan, press Cancel, and check that Move to Trash and Empty Trash ask before doing anything. They never actually trash files.
+
+CI runs all of them on every push.
+
 ## Releases
 
 GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) does two things:
@@ -82,6 +96,7 @@ git push origin v0.1.0
 src/
 ├── main.rs          window setup
 ├── app.rs           app state and what happens when you click things
+├── app/tests.rs     UI tests
 ├── scan.rs          the scans (caches, logs, unused, duplicates, folder sizes)
 ├── system.rs        macOS: Trash, Finder, free disk space
 ├── menu_bar.rs      the menu bar summary

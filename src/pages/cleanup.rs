@@ -3,7 +3,7 @@
 use super::finder_menu;
 use crate::components::{Button, StatValue, card, stat_row};
 use crate::format::format_size;
-use crate::scan::Item;
+use crate::scan::{self, Item};
 use crate::theme;
 use eframe::egui::{self, Color32, Frame, RichText};
 use egui_phosphor::regular as icon;
@@ -24,6 +24,25 @@ pub fn summary(ui: &mut egui::Ui, items: &[Item], appear: f32) {
             ("SELECTED", StatValue::Bytes(selected), theme::ACCENT),
         ],
     );
+    ui.add_space(12.0);
+}
+
+/// Smart Scan: one card per category with how much it would free.
+pub fn smart_summary(ui: &mut egui::Ui, items: &[Item], appear: f32) {
+    let colors = [theme::ACCENT, theme::WARN, theme::SUCCESS, theme::DANGER];
+    let cards: Vec<_> = scan::SMART_CATEGORIES
+        .iter()
+        .zip(colors)
+        .map(|(&category, color)| {
+            let size = items
+                .iter()
+                .filter(|i| i.category == category)
+                .map(|i| i.size)
+                .sum();
+            (category, StatValue::Bytes(size), color)
+        })
+        .collect();
+    stat_row(ui, appear, &cards);
     ui.add_space(12.0);
 }
 

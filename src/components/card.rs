@@ -53,7 +53,12 @@ fn stat_card(ui: &mut egui::Ui, appear: f32, label: &str, value: &StatValue, col
             // Small colored dot ties the label to the number's color.
             let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
             ui.painter().circle_filled(dot.center(), 3.5, color);
-            ui.label(RichText::new(label).small().strong().color(theme::MUTED));
+            ui.label(
+                RichText::new(label.to_uppercase())
+                    .small()
+                    .strong()
+                    .color(theme::MUTED),
+            );
         });
         ui.label(RichText::new(text).size(24.0).strong().color(color));
     });

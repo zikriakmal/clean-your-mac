@@ -4,6 +4,7 @@ use egui_phosphor::regular as icon;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
+    Smart,
     Caches,
     Logs,
     Unused,
@@ -13,7 +14,8 @@ pub enum Tab {
 
 impl Tab {
     /// Sidebar order.
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
+        Tab::Smart,
         Tab::Caches,
         Tab::Logs,
         Tab::Unused,
@@ -23,6 +25,7 @@ impl Tab {
 
     pub fn title(self) -> &'static str {
         match self {
+            Tab::Smart => "Smart Scan",
             Tab::Caches => "App Caches",
             Tab::Logs => "Logs",
             Tab::Unused => "Unused Files",
@@ -33,6 +36,7 @@ impl Tab {
 
     pub fn icon(self) -> &'static str {
         match self {
+            Tab::Smart => icon::MAGIC_WAND,
             Tab::Caches => icon::DATABASE,
             Tab::Logs => icon::FILE_TEXT,
             Tab::Unused => icon::HOURGLASS,
@@ -44,6 +48,7 @@ impl Tab {
     /// Sidebar section heading.
     pub fn group(self) -> &'static str {
         match self {
+            Tab::Smart => "SMART",
             Tab::Disk => "INSIGHTS",
             _ => "CLEAN UP",
         }
@@ -51,6 +56,9 @@ impl Tab {
 
     pub fn description(self) -> &'static str {
         match self {
+            Tab::Smart => {
+                "Caches, logs, duplicates and old downloads in one scan. Review the list, then move what you don't need to the Trash."
+            }
             Tab::Caches => {
                 "Temporary data apps keep in ~/Library/Caches. Safe to remove; apps rebuild it."
             }

@@ -22,6 +22,8 @@ pub struct Item {
     pub selected: bool,
     /// Which set of identical files this belongs to (duplicate scan only).
     pub group: Option<usize>,
+    /// Which part of Smart Scan found it; empty for the single-purpose scans.
+    pub category: &'static str,
 }
 
 impl Item {
@@ -32,6 +34,7 @@ impl Item {
             is_dir,
             selected: false,
             group: None,
+            category: "",
         }
     }
 
@@ -90,7 +93,7 @@ impl Progress {
         self.cancelled.store(true, Relaxed);
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
 
@@ -132,6 +135,42 @@ pub fn unused_files(dir: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<
 
 /// Files under `dir` with identical contents, grouped and listed group by group.
 /// The oldest copy in each group is left unselected (kept); the other copies are pre-selected.
+/// Smart Scan categories, in the order they're scanned and shown.
+pub const CACHES: &str = "Caches";
+pub const LOGS: &str = "Logs";
+pub const DUPLICATES: &str = "Duplicates";
+pub const OLD_DOWNLOADS: &str = "Old Downloads";
+pub const SMART_CATEGORIES: [&str; 4] = [CACHES, LOGS, DUPLICATES, OLD_DOWNLOADS];
+
+/// Everything at once: caches and logs (pre-selected, apps rebuild them), plus duplicates and
+/// files unused since `cutoff` in `downloads` (only extra duplicate copies are pre-selected).
+/// A file found twice is listed once, under the first category.
+pub fn smart_scan(downloads: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<Item> {
+    let mut found = vec![];
+    let mut seen = HashSet::new();
+    let mut add = |category, select_all: bool, items: Vec<Item>| {
+        for mut item in items {
+            if seen.insert(item.path.clone()) {
+                item.category = category;
+                item.selected |= select_all;
+                found.push(item);
+            }
+        }
+    };
+    add(CACHES, true, app_caches(progress));
+    add(LOGS, true, logs(progress));
+    add(DUPLICATES, false, duplicates(downloads, progress));
+    add(
+        OLD_DOWNLOADS,
+        false,
+        unused_files(downloads, cutoff, progress),
+    );
+    if progress.is_cancelled() {
+        return vec![];
+    }
+    found
+}
+
 pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
     // Step 1: same size is a cheap first filter. Hard links share an inode, so they are one file, not copies.
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
@@ -412,6 +451,29 @@ mod tests {
         );
         assert!(found.iter().all(|i| i.group == Some(0)));
         assert_finished(&progress);
+
+        // Smart Scan lists a file that is both old and a duplicate once, under Duplicates.
+        set_age(&dir.join("a.txt"), 200);
+        let cutoff = SystemTime::now() - Duration::from_secs(90 * 86_400);
+        let smart = smart_scan(&dir, cutoff, &progress);
+        let mine: Vec<_> = smart
+            .iter()
+            .filter(|i| i.path.starts_with(&dir))
+            .map(|i| (i.name(), i.category, i.selected))
+            .collect();
+        assert_eq!(
+            mine,
+            [
+                ("a.txt".to_string(), DUPLICATES, false), // now the oldest copy, so kept
+                ("b.txt".to_string(), DUPLICATES, true),
+            ]
+        );
+        assert!(
+            smart
+                .iter()
+                .filter(|i| i.category == CACHES)
+                .all(|i| i.selected)
+        );
 
         // A cancelled scan stops and reports nothing.
         let cancelled = Progress::default();
