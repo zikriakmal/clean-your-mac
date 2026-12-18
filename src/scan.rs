@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::SystemTime;
 
 /// Bytes read for the quick first-pass duplicate check.
@@ -57,6 +57,7 @@ pub struct Progress {
     step: Mutex<&'static str>,
     done: AtomicU64,
     total: AtomicU64,
+    cancelled: AtomicBool,
 }
 
 /// A point-in-time copy of `Progress` for drawing.
@@ -82,6 +83,15 @@ impl Progress {
         *self.step.lock().unwrap_or_else(|e| e.into_inner()) = step;
         self.done.store(0, Relaxed);
         self.total.store(total as u64, Relaxed);
+    }
+
+    /// Asks the scan to stop; it checks this between files and folders.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
     }
 
     fn advance(&self, units: usize) {
@@ -131,6 +141,9 @@ pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
             by_size.entry(meta.len()).or_default().push(path);
         }
     });
+    if progress.is_cancelled() {
+        return vec![];
+    }
     let same_size: Vec<(u64, Vec<PathBuf>)> = by_size
         .into_iter()
         .filter(|(_, paths)| paths.len() > 1)
@@ -142,6 +155,9 @@ pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
     for (size, paths) in same_size {
         let groups = group_by(paths, |p| {
             progress.advance(1);
+            if progress.is_cancelled() {
+                return None;
+            }
             hash_file(p, PREFIX_BYTES)
         });
         same_start.extend(groups.into_iter().map(|g| (size, g)));
@@ -158,6 +174,9 @@ pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
             // shortcut: identical = same 64-bit hash of the full contents; a byte-by-byte compare would rule out hash collisions entirely.
             group_by(paths, |p| {
                 progress.advance(1);
+                if progress.is_cancelled() {
+                    return None;
+                }
                 hash_file(p, u64::MAX)
             })
         };
@@ -196,8 +215,11 @@ pub fn main_folders(progress: &Progress) -> Vec<Item> {
     measure_each(folders, progress)
 }
 
-/// Total size of a file or folder; symlinks are not followed.
-pub fn size_of(path: &Path) -> u64 {
+/// Total size of a file or folder; symlinks are not followed. Stops early (returning a partial size) if cancelled.
+pub fn size_of(path: &Path, progress: &Progress) -> u64 {
+    if progress.is_cancelled() {
+        return 0;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -205,7 +227,12 @@ pub fn size_of(path: &Path) -> u64 {
         return meta.len();
     }
     fs::read_dir(path)
-        .map(|entries| entries.flatten().map(|e| size_of(&e.path())).sum())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| size_of(&e.path(), progress))
+                .sum()
+        })
         .unwrap_or(0)
 }
 
@@ -221,7 +248,7 @@ fn measure_each(paths: Vec<PathBuf>, progress: &Progress) -> Vec<Item> {
         .into_iter()
         .map(|path| {
             let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-            let item = Item::new(path.clone(), size_of(&path), is_dir);
+            let item = Item::new(path.clone(), size_of(&path, progress), is_dir);
             progress.advance(1);
             item
         })
@@ -248,20 +275,26 @@ fn walk_files_with_progress(
     let entries = top_level(dir);
     progress.begin(step, entries.len());
     for path in entries {
-        visit_path(path, visit);
+        if progress.is_cancelled() {
+            return;
+        }
+        visit_path(path, progress, visit);
         progress.advance(1);
     }
 }
 
 /// Calls `visit` for every regular file under `dir`.
-fn walk_files(dir: &Path, visit: &mut impl FnMut(PathBuf, &Metadata)) {
+fn walk_files(dir: &Path, progress: &Progress, visit: &mut impl FnMut(PathBuf, &Metadata)) {
     for path in top_level(dir) {
-        visit_path(path, visit);
+        if progress.is_cancelled() {
+            return;
+        }
+        visit_path(path, progress, visit);
     }
 }
 
 /// Visits a file, or walks into a folder. Skips hidden entries, symlinks and app bundles.
-fn visit_path(path: PathBuf, visit: &mut impl FnMut(PathBuf, &Metadata)) {
+fn visit_path(path: PathBuf, progress: &Progress, visit: &mut impl FnMut(PathBuf, &Metadata)) {
     let hidden = path
         .file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with('.'));
@@ -274,7 +307,7 @@ fn visit_path(path: PathBuf, visit: &mut impl FnMut(PathBuf, &Metadata)) {
     if meta.is_dir() {
         // Dirs with an extension are macOS bundles (.app, .photoslibrary); removing files inside breaks them.
         if path.extension().is_none() {
-            walk_files(&path, visit);
+            walk_files(&path, progress, visit);
         }
     } else if meta.is_file() {
         visit(path, &meta);
@@ -351,7 +384,7 @@ mod tests {
         let found = unused_files(&dir, cutoff, &progress);
         let names: Vec<_> = found.iter().map(Item::name).collect();
         assert_eq!(names, ["old.txt"]);
-        assert_eq!(size_of(&dir), 3 + 5 + 1);
+        assert_eq!(size_of(&dir, &Progress::default()), 3 + 5 + 1);
         assert_eq!(progress.snapshot().total, 3); // new.txt, sub, Foo.app
         assert_finished(&progress);
 
@@ -379,6 +412,12 @@ mod tests {
         );
         assert!(found.iter().all(|i| i.group == Some(0)));
         assert_finished(&progress);
+
+        // A cancelled scan stops and reports nothing.
+        let cancelled = Progress::default();
+        cancelled.cancel();
+        assert!(duplicates(&dir, &cancelled).is_empty());
+        assert!(unused_files(&dir, SystemTime::now(), &cancelled).is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }

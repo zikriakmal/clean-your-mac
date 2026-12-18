@@ -1,11 +1,19 @@
-//! App state and what happens when the user acts. Drawing lives in `views`.
+//! App state and what happens when the user acts. Drawing lives in `pages` and `components`.
 
+use crate::components::animation::{entrance, vertical_gradient};
+use crate::components::dialog::{self, Answer};
+use crate::components::empty_state::empty_state;
+use crate::components::page_header::page_header;
+use crate::components::side_nav::{NavItem, SideNav};
+use crate::format::format_size;
+use crate::menu_bar::{MenuAction, MenuBar};
+use crate::pages::{self, scan_controls::ScanClick};
 use crate::scan::{self, Item, Progress};
 use crate::system::{self, DiskSpace};
 use crate::tab::Tab;
 use crate::theme;
-use crate::views::{self, dialogs::Answer};
 use eframe::egui::{self, Frame};
+use egui_phosphor::regular as icon;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -16,6 +24,8 @@ const READY: &str = "Run a scan to see what can be cleaned.";
 const SECS_PER_DAY: u64 = 86_400;
 /// Below this window width the sidebar shows icons only.
 const COMPACT_WIDTH: f32 = 860.0;
+/// How often the menu bar's disk numbers are re-read.
+const MENU_BAR_REFRESH_SECS: f64 = 60.0;
 
 /// A destructive action waiting for the user to confirm it.
 #[derive(Clone, Copy)]
@@ -50,10 +60,16 @@ pub struct App {
     results_since: f64,
     /// The app icon, shown at the top of the sidebar.
     logo: Option<egui::TextureHandle>,
+    menu_bar: Option<MenuBar>,
+    /// What the menu bar shows now, and when the disk was last read for it.
+    menu_bar_shown: Option<(Option<DiskSpace>, u64)>,
+    disk_read_at: f64,
+    #[cfg(debug_assertions)]
+    shot: Option<crate::devshot::Shot>,
 }
 
 impl App {
-    pub fn new(logo: Option<egui::TextureHandle>) -> Self {
+    pub fn new(logo: Option<egui::TextureHandle>, menu_bar: Option<MenuBar>) -> Self {
         Self {
             tab: Tab::Caches,
             items: vec![],
@@ -68,6 +84,11 @@ impl App {
             page_since: 0.0,
             results_since: 0.0,
             logo,
+            menu_bar,
+            menu_bar_shown: None,
+            disk_read_at: 0.0,
+            #[cfg(debug_assertions)]
+            shot: crate::devshot::Shot::from_env(),
         }
     }
 }
@@ -120,6 +141,14 @@ impl App {
         });
         self.items.clear();
         self.status = "Scanning…".into();
+    }
+
+    /// Stops the running scan; its thread notices the flag and quits early.
+    fn cancel_scan(&mut self) {
+        if let Some(scan) = self.pending_scan.take() {
+            scan.progress.cancel();
+        }
+        self.status = "Scan cancelled.".into();
     }
 
     /// Picks up finished scan results; keeps repainting while waiting.
@@ -189,7 +218,7 @@ impl App {
                 let mut message = format!(
                     "Move {} item(s) ({}) to the Trash? You can restore them with Put Back in Finder.",
                     selected.len(),
-                    views::format_size(selected.iter().sum())
+                    format_size(selected.iter().sum())
                 );
                 let lost = groups_with_every_copy_selected(&self.items);
                 if lost > 0 {
@@ -205,7 +234,7 @@ impl App {
                 "Empty Trash",
             ),
         };
-        match views::dialogs::confirm(ctx, title, &message, yes) {
+        match dialog::confirm(ctx, title, &message, yes) {
             Answer::Waiting => {}
             Answer::No => self.confirm = None,
             Answer::Yes => {
@@ -218,48 +247,113 @@ impl App {
         }
     }
 
+    /// Keeps the menu bar's numbers fresh and handles its Open / Quit items.
+    fn drive_menu_bar(&mut self, ctx: &egui::Context) {
+        let Some(menu_bar) = &self.menu_bar else {
+            return;
+        };
+        match menu_bar.poll() {
+            Some(MenuAction::Open) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Some(MenuAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
+        if self.now - self.disk_read_at >= MENU_BAR_REFRESH_SECS {
+            self.disk = DiskSpace::of_home();
+            self.disk_read_at = self.now;
+        }
+        let shown = Some((self.disk, self.trashed));
+        if self.menu_bar_shown != shown {
+            menu_bar.update(self.disk, self.trashed);
+            self.menu_bar_shown = shown;
+        }
+        // shortcut: macOS may skip repaints for a hidden window, so numbers can lag then; fine for a summary.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(MENU_BAR_REFRESH_SECS));
+    }
+
+    /// Debug only: sets up the page asked for by `CYM_*` env vars, then saves a screenshot.
+    #[cfg(debug_assertions)]
+    fn drive_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(mut shot) = self.shot.take() else {
+            return;
+        };
+        if shot.frames == 0 {
+            if let Some(folder) = shot.folder.clone() {
+                self.folder = folder;
+            }
+            if let Some(tab) = shot.tab {
+                self.select_tab(tab);
+            }
+            if shot.scan {
+                self.start_scan();
+            }
+        }
+        let settled =
+            !self.is_scanning() && self.now - self.page_since.max(self.results_since) > 1.0;
+        shot.tick(ctx, settled);
+        self.shot = Some(shot);
+    }
+
     fn main_area(&mut self, ui: &mut egui::Ui, busy: bool) {
         // New page: fade in while sliding up a little.
-        let page = views::entrance(ui.ctx(), self.page_since);
+        let page = entrance(ui.ctx(), self.page_since);
         ui.set_opacity(page);
         ui.add_space((1.0 - page) * 14.0);
 
-        views::header(ui, self.tab);
-        match self.tab {
-            Tab::Disk => {
-                if views::disk::overview(ui, self.disk, self.trashed, busy, page) {
-                    self.confirm = Some(Confirm::EmptyTrash);
-                }
-            }
-            Tab::Unused => views::controls::folder_options(
+        let tab = self.tab;
+        let (scan_click, empty_trash) =
+            page_header(ui, tab.icon(), tab.title(), tab.description(), |ui| {
+                let scan = pages::scan_controls::scan_button(ui, busy);
+                let empty = tab == Tab::Disk && pages::disk::empty_trash_button(ui, busy);
+                (scan, empty)
+            });
+        match scan_click {
+            Some(ScanClick::Start) => self.start_scan(),
+            Some(ScanClick::Cancel) => self.cancel_scan(),
+            None => {}
+        }
+        if empty_trash {
+            self.confirm = Some(Confirm::EmptyTrash);
+        }
+
+        match tab {
+            Tab::Disk => pages::disk::overview(ui, self.disk, self.trashed, page),
+            Tab::Unused => pages::scan_controls::folder_options(
                 ui,
                 &mut self.folder,
                 Some(&mut self.unused_days),
                 busy,
             ),
-            Tab::Duplicates => views::controls::folder_options(ui, &mut self.folder, None, busy),
+            Tab::Duplicates => {
+                pages::scan_controls::folder_options(ui, &mut self.folder, None, busy)
+            }
             Tab::Caches | Tab::Logs => {}
         }
         let progress = self.pending_scan.as_ref().map(|s| s.progress.snapshot());
-        if views::controls::scan_bar(ui, progress, &self.status) {
-            self.start_scan();
-        }
+        pages::scan_controls::status(ui, progress, &self.status);
 
         if self.items.is_empty() {
             if !busy {
-                views::empty_state(ui);
+                empty_state(
+                    ui,
+                    icon::SPARKLE,
+                    "Nothing to show yet",
+                    "Press Scan to look for things you can clean up.",
+                );
             }
             return;
         }
 
         // New results: fade in, numbers count up, bars grow.
-        let results = views::entrance(ui.ctx(), self.results_since);
+        let results = entrance(ui.ctx(), self.results_since);
         ui.multiply_opacity(results);
-        if self.tab == Tab::Disk {
-            views::disk::breakdown(ui, &self.items, self.disk, results);
+        if tab == Tab::Disk {
+            pages::disk::breakdown(ui, &self.items, self.disk, results);
         } else {
-            views::results::summary(ui, &self.items, results);
-            views::results::list(ui, &mut self.items);
+            pages::cleanup::summary(ui, &self.items, results);
+            pages::cleanup::list(ui, &mut self.items);
         }
     }
 }
@@ -268,6 +362,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.now = ui.ctx().input(|i| i.time);
         self.check_scan_finished(ui.ctx());
+        self.drive_menu_bar(ui.ctx());
+        #[cfg(debug_assertions)]
+        self.drive_screenshot(ui.ctx());
         let busy = self.is_scanning();
         let compact = ui.ctx().content_rect().width() < COMPACT_WIDTH;
         let margin = if compact { 16 } else { 24 };
@@ -281,10 +378,23 @@ impl eframe::App for App {
                     .inner_margin(if compact { 10 } else { 16 }),
             )
             .show(ui, |ui| {
-                if let Some(tab) =
-                    views::sidebar::show(ui, self.tab, busy, compact, self.logo.as_ref())
-                {
-                    self.select_tab(tab);
+                let items = Tab::ALL.map(|t| NavItem {
+                    icon: t.icon(),
+                    label: t.title(),
+                    group: t.group(),
+                });
+                let clicked = SideNav {
+                    title: "Clean Your Mac",
+                    subtitle: "Free up disk space",
+                    logo: self.logo.as_ref(),
+                    items: &items,
+                    selected: Tab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0),
+                    enabled: !busy,
+                    compact,
+                }
+                .show(ui);
+                if let Some(index) = clicked {
+                    self.select_tab(Tab::ALL[index]);
                 }
             });
 
@@ -297,7 +407,7 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(margin, 12)),
                 )
                 .show(ui, |ui| {
-                    if views::results::action_bar(ui, &mut self.items) {
+                    if pages::cleanup::action_bar(ui, &mut self.items) {
                         self.confirm = Some(Confirm::TrashSelected);
                     }
                 });
@@ -305,7 +415,13 @@ impl eframe::App for App {
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BACKGROUND).inner_margin(margin))
-            .show(ui, |ui| self.main_area(ui, busy));
+            .show(ui, |ui| {
+                // Same top-to-bottom lightening as the icon's background.
+                let painter = ui.ctx().layer_painter(ui.layer_id());
+                let rect = ui.max_rect().expand(margin as f32);
+                vertical_gradient(&painter, rect, theme::BACKGROUND_TOP, theme::BACKGROUND);
+                self.main_area(ui, busy)
+            });
 
         if let Some(action) = self.confirm {
             self.confirm_dialog(&ui.ctx().clone(), action);

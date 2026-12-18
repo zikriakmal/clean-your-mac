@@ -5,5 +5,8 @@ edition = "2024"
 
 [dependencies]
 eframe = "0.38.1"
+egui-phosphor = "0.15.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.18.0"
 trash = "5.4.2"
+tray-icon = "0.28.0"

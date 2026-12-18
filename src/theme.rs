@@ -4,21 +4,29 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
 // Icon: teal "clean" screen.
 pub const ACCENT: Color32 = Color32::from_rgb(0, 188, 173);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(45, 214, 196);
 /// Deeper teal for fills that carry white text (teal is too light for it).
 pub const ACCENT_DEEP: Color32 = Color32::from_rgb(0, 128, 120);
 pub const SUCCESS: Color32 = Color32::from_rgb(110, 230, 200);
 // Icon: gold star.
 pub const WARN: Color32 = Color32::from_rgb(255, 208, 115);
 pub const DANGER: Color32 = Color32::from_rgb(240, 100, 100);
+pub const DANGER_HOVER: Color32 = Color32::from_rgb(255, 130, 128);
 
 // Icon: navy background, from its dark bottom to its lighter top.
 pub const SIDEBAR: Color32 = Color32::from_rgb(9, 31, 58);
 pub const BACKGROUND: Color32 = Color32::from_rgb(13, 46, 82);
+/// Top of the page background gradient (the icon's background lightens towards the top).
+pub const BACKGROUND_TOP: Color32 = Color32::from_rgb(18, 60, 104);
 pub const CARD: Color32 = Color32::from_rgb(21, 61, 102);
 pub const ROW_ALT: Color32 = Color32::from_rgb(26, 70, 114);
-const RAISED: Color32 = Color32::from_rgb(26, 76, 117);
-const RAISED_HOVER: Color32 = Color32::from_rgb(34, 103, 149);
+pub const RAISED: Color32 = Color32::from_rgb(26, 76, 117);
+pub const RAISED_HOVER: Color32 = Color32::from_rgb(34, 103, 149);
 const SUNKEN: Color32 = Color32::from_rgb(7, 26, 49);
+/// Outline of checkboxes and inputs, a step brighter than BORDER so they read on cards.
+const OUTLINE: Color32 = Color32::from_rgb(70, 120, 168);
+/// Hairline around cards.
+pub const BORDER: Color32 = Color32::from_rgb(36, 82, 128);
 
 // Icon: white monitor bezel and grey dust.
 pub const TEXT: Color32 = Color32::from_rgb(233, 237, 243);
@@ -27,6 +35,10 @@ pub const MUTED: Color32 = Color32::from_rgb(159, 171, 184);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(6, 30, 52);
 
 pub fn apply(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    ctx.set_fonts(fonts);
+
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
@@ -55,7 +67,8 @@ pub fn apply(ctx: &egui::Context) {
             state.fg_stroke.color = TEXT;
             state.corner_radius = CornerRadius::same(7);
         }
-        w.hovered.bg_stroke.color = ACCENT;
+        w.inactive.bg_stroke = Stroke::new(1.0, OUTLINE);
+        w.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
     });
 }
 

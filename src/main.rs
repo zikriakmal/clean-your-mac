@@ -1,11 +1,16 @@
 //! Clean Your Mac: finds caches, logs and old files you can move to the Trash.
 
 mod app;
+mod components;
+#[cfg(debug_assertions)]
+mod devshot;
+mod format;
+mod menu_bar;
+mod pages;
 mod scan;
 mod system;
 mod tab;
 mod theme;
-mod views;
 
 use eframe::egui;
 
@@ -27,8 +32,13 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            let logo = icon.map(|icon| views::sidebar::load_logo(&cc.egui_ctx, &icon));
-            Ok(Box::new(app::App::new(logo)))
+            let logo = icon
+                .as_ref()
+                .map(|icon| components::side_nav::load_logo(&cc.egui_ctx, icon));
+            let menu_bar = icon
+                .as_ref()
+                .and_then(|icon| menu_bar::MenuBar::new(&cc.egui_ctx, icon));
+            Ok(Box::new(app::App::new(logo, menu_bar)))
         }),
     )
 }

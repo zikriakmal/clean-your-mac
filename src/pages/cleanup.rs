@@ -1,11 +1,15 @@
-//! Scan results for the cleanable tabs: summary, selectable list and the Trash bar.
+//! Results of the cleanable scans: summary, selectable list and the Trash bar.
 
-use super::{StatValue, card, finder_menu, format_size, stat_row};
+use super::finder_menu;
+use crate::components::{Button, StatValue, card, stat_row};
+use crate::format::format_size;
 use crate::scan::Item;
 use crate::theme;
 use eframe::egui::{self, Color32, Frame, RichText};
+use egui_phosphor::regular as icon;
 
-const ROW_HEIGHT: f32 = 30.0;
+const ROW_HEIGHT: f32 = 34.0;
+const SIZE_COLUMN: f32 = 84.0;
 
 /// Item count, total size and selected size.
 pub fn summary(ui: &mut egui::Ui, items: &[Item], appear: f32) {
@@ -51,25 +55,36 @@ fn row(ui: &mut egui::Ui, item: &mut Item, shaded: bool) {
     };
     Frame::new()
         .fill(fill)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 0))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 0))
         .show(ui, |ui| {
             ui.set_height(ROW_HEIGHT);
+            ui.set_min_width(ui.available_width());
             ui.horizontal_centered(|ui| {
                 ui.checkbox(&mut item.selected, "");
                 let size = RichText::new(format_size(item.size))
-                    .monospace()
+                    .strong()
                     .color(theme::size_color(item.size));
-                ui.add_sized([80.0, ROW_HEIGHT], egui::Label::new(size));
-                let icon = if item.is_dir { "📁" } else { "📄" };
-                let name = RichText::new(format!("{icon} {}", item.name())).strong();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(SIZE_COLUMN, ROW_HEIGHT),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| ui.label(size),
+                );
+                ui.add_space(6.0);
+                let glyph = if item.is_dir {
+                    icon::FOLDER
+                } else {
+                    icon::FILE
+                };
+                ui.label(RichText::new(glyph).color(theme::ACCENT));
+                let name = RichText::new(item.name()).color(theme::TEXT);
                 let name = ui.add(
                     egui::Label::new(name)
                         .truncate()
                         .sense(egui::Sense::click()),
                 );
                 finder_menu(&name, &item.path);
-                let parent = RichText::new(item.parent()).small().weak();
+                let parent = RichText::new(item.parent()).small().color(theme::MUTED);
                 let parent = ui.add(
                     egui::Label::new(parent)
                         .truncate()
@@ -89,27 +104,26 @@ pub fn action_bar(ui: &mut egui::Ui, items: &mut [Item]) -> bool {
         .collect();
     let mut trash_clicked = false;
     ui.horizontal(|ui| {
-        if ui.button("Select all").clicked() {
+        if Button::secondary("Select all")
+            .icon(icon::CHECK_SQUARE)
+            .show(ui)
+        {
             items.iter_mut().for_each(|i| i.selected = true);
         }
-        if ui.button("Select none").clicked() {
+        if Button::secondary("Select none").icon(icon::SQUARE).show(ui) {
             items.iter_mut().for_each(|i| i.selected = false);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = egui::Button::new(
-                RichText::new("🗑  Move to Trash")
-                    .strong()
-                    .color(theme::TEXT),
-            )
-            .fill(theme::DANGER)
-            .min_size(egui::vec2(160.0, 34.0));
-            trash_clicked = ui.add_enabled(!selected.is_empty(), button).clicked();
+            trash_clicked = Button::danger("Move to Trash")
+                .icon(icon::TRASH)
+                .enabled(!selected.is_empty())
+                .show(ui);
             let summary = format!(
                 "{} selected · {}",
                 selected.len(),
                 format_size(selected.iter().sum())
             );
-            ui.label(RichText::new(summary).weak());
+            ui.label(RichText::new(summary).color(theme::MUTED));
         });
     });
     trash_clicked

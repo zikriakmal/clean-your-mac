@@ -1,5 +1,7 @@
 //! The sections listed in the sidebar.
 
+use egui_phosphor::regular as icon;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
     Caches,
@@ -31,11 +33,19 @@ impl Tab {
 
     pub fn icon(self) -> &'static str {
         match self {
-            Tab::Caches => "🗄",
-            Tab::Logs => "📜",
-            Tab::Unused => "⏳",
-            Tab::Duplicates => "📑",
-            Tab::Disk => "💽",
+            Tab::Caches => icon::DATABASE,
+            Tab::Logs => icon::FILE_TEXT,
+            Tab::Unused => icon::HOURGLASS,
+            Tab::Duplicates => icon::COPY,
+            Tab::Disk => icon::HARD_DRIVES,
+        }
+    }
+
+    /// Sidebar section heading.
+    pub fn group(self) -> &'static str {
+        match self {
+            Tab::Disk => "INSIGHTS",
+            _ => "CLEAN UP",
         }
     }
 
