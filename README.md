@@ -20,11 +20,15 @@
 ## Features
 
 - **Smart Scan.** One click scans caches, logs, duplicates and old files in Downloads. You get a card per category and one list to review. Caches and logs are pre-selected because they're safe to remove; your own files are not.
+- **Developer Junk.** Finds Xcode DerivedData, device support files and simulator caches; npm, Yarn, pip, Gradle, Cargo, Go and CocoaPods caches; and Homebrew downloads. It also finds `node_modules` and Rust `target` folders in projects you haven't built for N days. Xcode Archives are listed but never pre-selected, because you need them to read crash reports.
+- **App Uninstaller.** Lists every app with its size, biggest first, with search. Click an app to see it plus everything it left in `~/Library` (Application Support, Caches, Containers, Preferences, saved state and more). It matches files by exact name or bundle ID only, so another app's files are never picked up. Apps that come with macOS are refused.
+- **Large Files.** Lists every file over a size you choose (500 MB by default) in any folder.
 - **Disk Overview.** See how full your disk is and which folders (Library, Applications, Downloads, Movies…) take the most space.
 - **App Caches.** Lists everything in `~/Library/Caches` by size. Apps rebuild their caches, so these are safe to remove.
 - **Logs.** Finds old log folders in `~/Library/Logs`.
 - **Unused Files.** Finds files in any folder that you haven't opened or changed for N days.
 - **Duplicates.** Finds files with identical contents. It compares sizes, then a quick hash, then a full hash, and skips hard links. The oldest copy of each file is kept and the other copies are pre-selected.
+- **Low-space alert.** When free space drops below 10 GB, you get a macOS notification and the menu bar shows ⚠. Its menu has a **Smart Scan…** shortcut.
 - **Menu bar summary.** While the app runs, free space shows in the macOS menu bar. Click it to see used, free and total space, or to open the app.
 - **Safe by design.** Nothing is deleted directly. Files go to the Trash through Finder, so **Put Back** works, and every Trash action asks you to confirm first.
 - **Live progress.** Every scan shows a percentage and can be cancelled at any time.
@@ -73,22 +77,33 @@ cargo run                 # run in development
 cargo test
 ```
 
-- **Scan tests** (`src/scan.rs`) run each scan on temporary folders: unused files, duplicates, Smart Scan and cancelling.
+- **Scan tests** (`src/scan.rs`, `src/uninstall.rs`, `src/system.rs`) run each scan on temporary folders. They cover unused files, duplicates, Smart Scan, developer junk, large files, cancelling, leftover matching and the low-space alert.
 - **UI tests** (`src/app/tests.rs`) use [egui_kittest](https://crates.io/crates/egui_kittest) to drive the real app headlessly through its accessibility tree. They click sidebar items, run a scan, press Cancel, and check that Move to Trash and Empty Trash ask before doing anything. They never actually trash files.
 
 CI runs all of them on every push.
 
 ## Releases
 
-GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) does two things:
-
-- **On every push and pull request:** checks formatting, runs clippy and the tests, and uploads the zipped app as a build artifact.
-- **When you push a version tag:** also publishes a GitHub Release with the app attached.
+Releases are cut from tags. Run the release script from a clean `main`:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+scripts/release.sh 0.2.0
 ```
+
+It does the following:
+
+1. Sets the version in `Cargo.toml`.
+2. Runs the same checks as CI (fmt, clippy, tests).
+3. Commits `chore: release v0.2.0` and creates the tag `v0.2.0`.
+4. Asks before pushing.
+
+Pushing the tag starts [`.github/workflows/build.yml`](.github/workflows/build.yml), which:
+
+- checks that the tag matches the version in `Cargo.toml`
+- builds `Clean Your Mac.app` with that version
+- publishes a GitHub Release with the zipped app and notes generated from the commit messages
+
+Every other push and pull request runs the same checks and uploads the zipped app as a build artifact.
 
 ## Project structure
 
@@ -100,6 +115,7 @@ src/
 ├── scan.rs          the scans (caches, logs, unused, duplicates, folder sizes)
 ├── system.rs        macOS: Trash, Finder, free disk space
 ├── menu_bar.rs      the menu bar summary
+├── uninstall.rs     lists apps and finds their leftover files
 ├── theme.rs         colors and widget styling
 ├── components/      reusable UI: Button, SideNav, cards, dialog, progress…
 └── pages/           screens built from those components

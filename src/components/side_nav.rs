@@ -18,6 +18,8 @@ pub struct NavItem<'a> {
 pub struct SideNav<'a> {
     pub title: &'a str,
     pub subtitle: &'a str,
+    /// Shown under the subtitle, e.g. "v0.2.0".
+    pub version: &'a str,
     pub logo: Option<&'a egui::TextureHandle>,
     pub items: &'a [NavItem<'a>],
     pub selected: usize,
@@ -42,6 +44,14 @@ impl SideNav<'_> {
     pub fn show(&self, ui: &mut egui::Ui) -> Option<usize> {
         self.header(ui);
 
+        // Scrolls when the window is too short for every item.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.items_with_highlight(ui))
+            .inner
+    }
+
+    fn items_with_highlight(&self, ui: &mut egui::Ui) -> Option<usize> {
         // Reserve a spot under the items for the highlight; it's filled in once we know where it goes.
         let highlight = ui.painter().add(egui::Shape::Noop);
         let mut selected_rect = None;
@@ -64,8 +74,12 @@ impl SideNav<'_> {
 
         if let Some(rect) = selected_rect {
             let id = egui::Id::unique("nav_highlight");
-            let top = ui.ctx().animate_value_with_time(id, rect.top(), SLIDE_SECS);
-            let rect = rect.translate(egui::vec2(0.0, top - rect.top()));
+            // Animate the offset within the list, so scrolling moves the highlight instantly.
+            let origin = ui.min_rect().top();
+            let top = ui
+                .ctx()
+                .animate_value_with_time(id, rect.top() - origin, SLIDE_SECS);
+            let rect = rect.translate(egui::vec2(0.0, origin + top - rect.top()));
             ui.painter()
                 .set(highlight, egui::Shape::rect_filled(rect, 10, theme::ACCENT));
         }
@@ -79,15 +93,19 @@ impl SideNav<'_> {
                 ui.add(egui::Image::from_texture(logo).fit_to_exact_size(egui::vec2(44.0, 44.0)));
             }
         };
+        let version = RichText::new(self.version).size(10.0).color(theme::MUTED);
         if self.compact {
-            ui.vertical_centered(logo);
+            ui.vertical_centered(|ui| {
+                logo(ui);
+                ui.label(version);
+            });
         } else {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 logo(ui);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add_space(5.0);
+                    ui.add_space(1.0);
                     ui.label(
                         RichText::new(self.title)
                             .size(16.0)
@@ -95,6 +113,7 @@ impl SideNav<'_> {
                             .color(theme::TEXT),
                     );
                     ui.label(RichText::new(self.subtitle).small().color(theme::MUTED));
+                    ui.label(version);
                 });
             });
         }

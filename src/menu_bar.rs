@@ -1,7 +1,7 @@
 //! Item in the macOS menu bar (top right): shows free space, and a disk summary when clicked.
 
 use crate::format::format_size;
-use crate::system::DiskSpace;
+use crate::system::{DiskSpace, LOW_SPACE};
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -15,6 +15,7 @@ pub struct MenuBar {
     total: MenuItem,
     trashed: MenuItem,
     open: MenuItem,
+    smart_scan: MenuItem,
     quit: MenuItem,
     clicks: Receiver<MenuEvent>,
 }
@@ -22,6 +23,7 @@ pub struct MenuBar {
 /// What the user picked from the menu.
 pub enum MenuAction {
     Open,
+    SmartScan,
     Quit,
 }
 
@@ -33,6 +35,7 @@ impl MenuBar {
         let total = MenuItem::new("", false, None);
         let trashed = MenuItem::new("", false, None);
         let open = MenuItem::new("Open Clean Your Mac", true, None);
+        let smart_scan = MenuItem::new("Smart Scan…", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::with_items(&[
             &used,
@@ -41,6 +44,7 @@ impl MenuBar {
             &trashed,
             &PredefinedMenuItem::separator(),
             &open,
+            &smart_scan,
             &quit,
         ])
         .ok()?;
@@ -67,6 +71,7 @@ impl MenuBar {
             total,
             trashed,
             open,
+            smart_scan,
             quit,
             clicks,
         })
@@ -78,8 +83,15 @@ impl MenuBar {
             self.tray.set_title(Some("Disk ?"));
             return;
         };
-        self.tray
-            .set_title(Some(format!("{} free", format_size(disk.available))));
+        self.tray.set_title(Some(format!(
+            "{}{} free",
+            if disk.available < LOW_SPACE {
+                "⚠ "
+            } else {
+                ""
+            },
+            format_size(disk.available)
+        )));
         self.used.set_text(format!(
             "Used: {} ({:.0}%)",
             format_size(disk.used()),
@@ -98,6 +110,9 @@ impl MenuBar {
         while let Ok(event) = self.clicks.try_recv() {
             if event.id() == self.open.id() {
                 return Some(MenuAction::Open);
+            }
+            if event.id() == self.smart_scan.id() {
+                return Some(MenuAction::SmartScan);
             }
             if event.id() == self.quit.id() {
                 return Some(MenuAction::Quit);

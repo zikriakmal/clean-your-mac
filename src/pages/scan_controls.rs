@@ -28,8 +28,19 @@ pub fn scan_button(ui: &mut egui::Ui, scanning: bool) -> Option<ScanClick> {
     }
 }
 
-/// Folder input with Browse on one row, and the age input on a second row when `days` is given.
-pub fn folder_options(ui: &mut egui::Ui, folder: &mut String, days: Option<&mut u64>, busy: bool) {
+/// A second-row setting under the folder input.
+pub enum Setting<'a> {
+    DaysUnused(&'a mut u64),
+    MinSizeMb(&'a mut u64),
+}
+
+/// Folder input with Browse on one row, and an optional setting on a second row.
+pub fn folder_options(
+    ui: &mut egui::Ui,
+    folder: &mut String,
+    setting: Option<Setting>,
+    busy: bool,
+) {
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add_enabled_ui(!busy, |ui| {
@@ -53,12 +64,19 @@ pub fn folder_options(ui: &mut egui::Ui, folder: &mut String, days: Option<&mut 
                     }
                 }
             });
-            if let Some(days) = days {
+            if let Some(setting) = setting {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::CALENDAR_BLANK).color(theme::ACCENT));
-                    ui.label("Not used for");
-                    ui.add(egui::DragValue::new(days).range(1..=3650).suffix(" days"));
+                ui.horizontal(|ui| match setting {
+                    Setting::DaysUnused(days) => {
+                        ui.label(RichText::new(icon::CALENDAR_BLANK).color(theme::ACCENT));
+                        ui.label("Not used for");
+                        ui.add(egui::DragValue::new(days).range(1..=3650).suffix(" days"))
+                    }
+                    Setting::MinSizeMb(mb) => {
+                        ui.label(RichText::new(icon::FILE_ARROW_UP).color(theme::ACCENT));
+                        ui.label("At least");
+                        ui.add(egui::DragValue::new(mb).range(1..=1_000_000).suffix(" MB"))
+                    }
                 });
             }
         });

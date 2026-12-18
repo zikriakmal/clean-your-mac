@@ -15,9 +15,9 @@ fn harness() -> Harness<'static, App> {
         })
 }
 
-/// Steps frames until the background scan finishes (or panics after ~10 s).
+/// Steps frames until the background scan finishes (or panics after ~2 min; CI Macs carry several Xcodes).
 fn wait_for_scan(harness: &mut Harness<'_, App>) {
-    for _ in 0..1000 {
+    for _ in 0..12_000 {
         harness.step();
         if !harness.state().is_scanning() {
             harness.run_steps(30); // let the entrance animations settle
@@ -168,4 +168,45 @@ fn smart_scan_shows_a_card_per_category() {
         );
     }
     assert!(harness.query_by_label("1 selected · 2.9 KB").is_some());
+}
+
+#[test]
+fn uninstaller_lists_apps_then_shows_leftovers() {
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::Tab, "Uninstaller")
+        .click();
+    harness.step();
+    assert!(
+        harness.state().is_scanning(),
+        "measures apps when the page opens"
+    );
+    wait_for_scan(&mut harness);
+
+    let apps = &harness.state().apps;
+    assert!(!apps.is_empty());
+    assert!(
+        apps.windows(2).all(|w| w[0].size >= w[1].size),
+        "biggest first"
+    );
+    assert!(
+        apps.iter().all(|a| a.name() != "Safari.app"),
+        "protected apps hidden"
+    );
+
+    let first = apps[apps.len() - 1].path.clone(); // smallest app: quickest to measure
+    let name = uninstall::app_name(&first);
+    harness.state_mut().app_filter = name.clone();
+    harness.run_steps(5);
+    harness.get_by_label(&name).click();
+    harness.step();
+    wait_for_scan(&mut harness);
+    let items = &harness.state().items;
+    assert_eq!(items[0].path, first, "the app itself is listed first");
+    assert!(items.iter().all(|i| i.selected));
+
+    harness.get_by_label("All apps").click();
+    harness.run_steps(5);
+    assert!(harness.state().uninstall_app.is_none());
+    assert!(harness.state().items.is_empty());
 }

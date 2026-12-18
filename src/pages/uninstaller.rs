@@ -1,0 +1,114 @@
+//! Uninstaller: every app with its size; clicking one shows it with its leftovers.
+
+use crate::components::animation::hover_fade;
+use crate::components::{Button, card};
+use crate::format::format_size;
+use crate::scan::Item;
+use crate::theme;
+use crate::uninstall::app_name;
+use eframe::egui::{self, Color32, RichText};
+use egui_phosphor::regular as icon;
+use std::path::{Path, PathBuf};
+
+const ROW_HEIGHT: f32 = 44.0;
+
+/// Search box plus the app list, biggest first. Returns the app that was clicked.
+pub fn app_list(ui: &mut egui::Ui, apps: &[Item], filter: &mut String) -> Option<PathBuf> {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::MAGNIFYING_GLASS).color(theme::MUTED));
+        ui.add(
+            egui::TextEdit::singleline(filter)
+                .hint_text("Search apps")
+                .desired_width(260.0),
+        );
+    });
+    ui.add_space(10.0);
+
+    let needle = filter.to_lowercase();
+    let shown: Vec<&Item> = apps
+        .iter()
+        .filter(|app| app_name(&app.path).to_lowercase().contains(&needle))
+        .collect();
+    let mut clicked = None;
+    card().inner_margin(6).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            ROW_HEIGHT,
+            shown.len(),
+            |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for app in &shown[range] {
+                    if app_row(ui, app).clicked() {
+                        clicked = Some(app.path.clone());
+                    }
+                }
+            },
+        );
+    });
+    clicked
+}
+
+/// Name on the left, size and a chevron on the right; the whole row is clickable.
+fn app_row(ui: &mut egui::Ui, app: &Item) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let name = app_name(&app.path);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    if ui.is_rect_visible(rect) {
+        let hover = hover_fade(ui, &response);
+        let painter = ui.painter();
+        let font = egui::FontId::proportional;
+        painter.rect_filled(rect, 8, Color32::from_white_alpha((14.0 * hover) as u8));
+        let left = rect.left_center() + egui::vec2(14.0, 0.0);
+        painter.text(
+            left,
+            egui::Align2::LEFT_CENTER,
+            icon::PACKAGE,
+            font(18.0),
+            theme::ACCENT,
+        );
+        painter.text(
+            left + egui::vec2(30.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            &name,
+            font(15.0),
+            theme::TEXT,
+        );
+        let right = rect.right_center() - egui::vec2(14.0, 0.0);
+        painter.text(
+            right,
+            egui::Align2::RIGHT_CENTER,
+            icon::CARET_RIGHT,
+            font(14.0),
+            theme::MUTED,
+        );
+        painter.text(
+            right - egui::vec2(26.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            format_size(app.size),
+            font(14.0),
+            theme::size_color(app.size),
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// "All apps" back button and the chosen app's name above its leftovers. Returns true on Back.
+pub fn detail_header(ui: &mut egui::Ui, app: &Path, busy: bool) -> bool {
+    let mut back = false;
+    ui.horizontal(|ui| {
+        back = Button::secondary("All apps")
+            .icon(icon::ARROW_LEFT)
+            .enabled(!busy)
+            .show(ui);
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(app_name(app))
+                .size(16.0)
+                .strong()
+                .color(theme::TEXT),
+        );
+    });
+    ui.add_space(12.0);
+    back
+}

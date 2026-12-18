@@ -1,7 +1,7 @@
 //! Debug builds only: renders the app to a PNG and quits, so the UI can be checked without
 //! screen-recording permission.
 //!
-//! `CYM_SHOT=out.png [CYM_TAB=disk] [CYM_SCAN=1] [CYM_FOLDER=~/x] [CYM_SIZE=1000x680] cargo run`
+//! `CYM_SHOT=out.png [CYM_TAB=disk] [CYM_SCAN=1] [CYM_FOLDER=~/x] [CYM_APP=/Applications/X.app] [CYM_SIZE=1000x680] cargo run`
 
 use crate::tab::Tab;
 use eframe::egui;
@@ -18,6 +18,8 @@ pub struct Shot {
     size: Option<egui::Vec2>,
     pub frames: u32,
     requested: bool,
+    /// App to pick on the Uninstaller page.
+    pub app: Option<String>,
 }
 
 impl Shot {
@@ -36,6 +38,7 @@ impl Shot {
             tab,
             scan: env::var("CYM_SCAN").is_ok(),
             folder: env::var("CYM_FOLDER").ok(),
+            app: env::var("CYM_APP").ok(),
             size,
             frames: 0,
             requested: false,

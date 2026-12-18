@@ -1,0 +1,129 @@
+//! App uninstaller: an app bundle plus the files it left in ~/Library.
+
+use crate::scan::{Item, Progress, measure_each};
+use crate::system::home;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Where apps keep their per-user data, relative to home.
+const LEFTOVER_DIRS: [&str; 11] = [
+    "Library/Application Support",
+    "Library/Caches",
+    "Library/Containers",
+    "Library/Group Containers",
+    "Library/Preferences",
+    "Library/Saved Application State",
+    "Library/HTTPStorages",
+    "Library/WebKit",
+    "Library/Logs",
+    "Library/LaunchAgents",
+    "Library/Cookies",
+];
+
+/// Every removable app in /Applications and ~/Applications, measured. Apps macOS protects
+/// (Safari and friends are restricted links into the system volume) are left out.
+pub fn installed_apps(progress: &Progress) -> Vec<Item> {
+    let apps = [PathBuf::from("/Applications"), home().join("Applications")]
+        .iter()
+        .flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "app") && !is_protected(path))
+        .collect();
+    measure_each(apps, progress)
+}
+
+/// Links (Safari points into the sealed system volume) and SIP-restricted bundles.
+fn is_protected(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const SF_RESTRICTED: u32 = 0x0008_0000;
+    fs::symlink_metadata(path).map_or(true, |m| {
+        m.is_symlink() || m.st_flags() & SF_RESTRICTED != 0
+    })
+}
+
+/// "Visual Studio Code" for /Applications/Visual Studio Code.app.
+pub fn app_name(app: &Path) -> String {
+    app.file_stem().unwrap_or_default().to_string_lossy().into()
+}
+
+/// The app and everything it left in ~/Library, all pre-selected.
+pub fn app_with_leftovers(app: &Path, progress: &Progress) -> Vec<Item> {
+    let bundle_id = bundle_id(app);
+    let name = app_name(app);
+    let home = home();
+    let mut paths = vec![app.to_path_buf()];
+    for dir in LEFTOVER_DIRS {
+        for path in fs::read_dir(home.join(dir)).into_iter().flatten().flatten() {
+            let entry = path.file_name().to_string_lossy().into_owned();
+            if is_leftover(&entry, bundle_id.as_deref(), &name) {
+                paths.push(path.path());
+            }
+        }
+    }
+    let mut items = measure_each(paths, progress);
+    items.iter_mut().for_each(|item| item.selected = true);
+    items
+}
+
+fn bundle_id(app: &Path) -> Option<String> {
+    let plist = app.join("Contents/Info.plist");
+    let out = Command::new("plutil")
+        .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+        .arg(plist)
+        .output()
+        .ok()?;
+    let id = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !id.is_empty()).then_some(id)
+}
+
+/// Exact matches only, so another app's data with a similar name is never picked up:
+/// `Slack`, `com.tinyspeck.slackmacgap`, `com.tinyspeck.slackmacgap.plist` / `.savedState`
+/// / `.helper`, and group containers like `TEAMID.com.tinyspeck.slackmacgap`.
+fn is_leftover(entry: &str, bundle_id: Option<&str>, app_name: &str) -> bool {
+    let entry = entry.to_lowercase();
+    if entry == app_name.to_lowercase() {
+        return true;
+    }
+    let Some(id) = bundle_id.map(str::to_lowercase) else {
+        return false;
+    };
+    entry == id || entry.starts_with(&format!("{id}.")) || entry.ends_with(&format!(".{id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_only_this_apps_files() {
+        let id = Some("com.tinyspeck.slackmacgap");
+        for entry in [
+            "Slack",
+            "com.tinyspeck.slackmacgap",
+            "com.tinyspeck.slackmacgap.plist",
+            "com.tinyspeck.slackmacgap.savedState",
+            "TEAMID.com.tinyspeck.slackmacgap",
+        ] {
+            assert!(is_leftover(entry, id, "Slack"), "{entry}");
+        }
+        for entry in [
+            "Slack Helper Data",
+            "com.tinyspeck.slackmacgapx",
+            "Google",
+            "com.tinyspeck",
+        ] {
+            assert!(!is_leftover(entry, id, "Slack"), "{entry}");
+        }
+        assert!(!is_leftover("com.x.y", None, "Slack"));
+    }
+
+    #[test]
+    fn hides_apps_macos_protects() {
+        assert!(is_protected(Path::new("/Applications/Safari.app")));
+        let app = std::env::temp_dir().join(format!("cym-{}.app", std::process::id()));
+        fs::create_dir_all(&app).unwrap();
+        assert!(!is_protected(&app));
+        fs::remove_dir_all(&app).unwrap();
+    }
+}

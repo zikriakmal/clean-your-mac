@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds target/Clean Your Mac.app
 set -e
+# The app version comes from Cargo.toml unless VERSION is set.
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 cargo build --release
 APP="target/Clean Your Mac.app/Contents"
 mkdir -p "$APP/MacOS" "$APP/Resources"

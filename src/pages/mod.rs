@@ -3,6 +3,7 @@
 pub mod cleanup;
 pub mod disk;
 pub mod scan_controls;
+pub mod uninstaller;
 
 use crate::system;
 use eframe::egui;

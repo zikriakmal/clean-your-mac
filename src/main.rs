@@ -11,6 +11,7 @@ mod scan;
 mod system;
 mod tab;
 mod theme;
+mod uninstall;
 
 use eframe::egui;
 

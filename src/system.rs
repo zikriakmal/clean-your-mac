@@ -3,6 +3,40 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Below this much free space the menu bar warns and a notification is shown.
+pub const LOW_SPACE: u64 = 10 * 1024 * 1024 * 1024;
+/// Free space must climb this far back above `LOW_SPACE` before warning again, so a disk
+/// hovering around the limit doesn't notify every minute.
+const LOW_SPACE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+
+/// True when a low-space notification should be shown now. `warned` remembers that one was.
+pub fn low_space_alert(available: u64, warned: &mut bool) -> bool {
+    if available >= LOW_SPACE + LOW_SPACE_MARGIN {
+        *warned = false;
+    }
+    let alert = available < LOW_SPACE && !*warned;
+    *warned |= alert;
+    alert
+}
+
+/// Shows a macOS notification.
+// shortcut: osascript notifications show the Script Editor icon and can't open the app; use
+// UNUserNotificationCenter (needs a signed bundle) once the app is signed.
+pub fn notify(title: &str, message: &str) {
+    let _ = Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            title,
+            message,
+        ])
+        .spawn();
+}
+
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
@@ -80,6 +114,17 @@ impl DiskSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_space_alert_fires_once_per_drop() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let mut warned = false;
+        let alerts: Vec<bool> = [50, 9, 8, 11, 9, 13, 9]
+            .map(|gb| low_space_alert(gb * GB, &mut warned))
+            .into();
+        // 11 GB is above the limit but within the margin, so 9 GB again stays quiet.
+        assert_eq!(alerts, [false, true, false, false, false, false, true]);
+    }
 
     #[test]
     fn parses_df_output() {

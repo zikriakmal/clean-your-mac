@@ -7,11 +7,15 @@ use crate::components::page_header::page_header;
 use crate::components::side_nav::{NavItem, SideNav};
 use crate::format::format_size;
 use crate::menu_bar::{MenuAction, MenuBar};
-use crate::pages::{self, scan_controls::ScanClick};
+use crate::pages::{
+    self,
+    scan_controls::{ScanClick, Setting},
+};
 use crate::scan::{self, Item, Progress};
 use crate::system::{self, DiskSpace};
 use crate::tab::Tab;
 use crate::theme;
+use crate::uninstall;
 use eframe::egui::{self, Frame};
 use egui_phosphor::regular as icon;
 use std::path::{Path, PathBuf};
@@ -49,6 +53,17 @@ pub struct App {
     /// Folder for the Unused Files and Duplicates scans.
     folder: String,
     unused_days: u64,
+    /// Where Developer Junk looks for projects, and where Large Files looks.
+    projects_folder: String,
+    large_folder: String,
+    large_min_mb: u64,
+    /// Installed apps with sizes (measured when the Uninstaller first opens), the search text,
+    /// and the app being looked at; while it's set, `items` holds that app and its leftovers.
+    apps: Vec<Item>,
+    app_filter: String,
+    uninstall_app: Option<PathBuf>,
+    /// Set once the low-space notification was shown, until space recovers.
+    low_space_warned: bool,
     status: String,
     disk: Option<DiskSpace>,
     /// Bytes moved to Trash this session.
@@ -76,6 +91,13 @@ impl App {
             pending_scan: None,
             folder: system::home().join("Downloads").to_string_lossy().into(),
             unused_days: 90,
+            projects_folder: system::home().to_string_lossy().into(),
+            large_folder: system::home().to_string_lossy().into(),
+            large_min_mb: 500,
+            apps: vec![],
+            app_filter: String::new(),
+            uninstall_app: None,
+            low_space_warned: false,
             status: READY.into(),
             disk: DiskSpace::of_home(),
             trashed: 0,
@@ -104,6 +126,9 @@ impl App {
             self.page_since = self.now;
             self.items.clear();
             self.status = READY.into();
+            if tab == Tab::Uninstall && self.apps.is_empty() {
+                self.start_scan();
+            }
         }
     }
 
@@ -125,6 +150,21 @@ impl App {
                 let folder = PathBuf::from(&self.folder);
                 self.scan_in_background(move |p| scan::unused_files(&folder, cutoff, p));
             }
+            Tab::DevJunk => {
+                let folder = PathBuf::from(&self.projects_folder);
+                self.scan_in_background(move |p| scan::developer_junk(&folder, cutoff, p));
+            }
+            Tab::LargeFiles => {
+                let folder = PathBuf::from(&self.large_folder);
+                let min_size = self.large_min_mb * 1024 * 1024;
+                self.scan_in_background(move |p| scan::large_files(&folder, min_size, p));
+            }
+            Tab::Uninstall => match self.uninstall_app.clone() {
+                None => self.scan_in_background(uninstall::installed_apps),
+                Some(app) => {
+                    self.scan_in_background(move |p| uninstall::app_with_leftovers(&app, p))
+                }
+            },
         }
     }
 
@@ -160,6 +200,12 @@ impl App {
             return;
         };
         match pending.result.try_recv() {
+            Ok(apps) if self.tab == Tab::Uninstall && self.uninstall_app.is_none() => {
+                self.status = format!("{} apps. Click one to see what it left behind.", apps.len());
+                self.apps = apps;
+                self.results_since = self.now;
+                self.pending_scan = None;
+            }
             Ok(items) => {
                 self.status = format!("Scan complete. Found {} items.", items.len());
                 self.items = items;
@@ -190,6 +236,11 @@ impl App {
             keep
         });
         self.trashed += moved;
+        if self.tab == Tab::Uninstall && failed.is_empty() {
+            self.apps.retain(|app| app.path.exists());
+            self.uninstall_app = None;
+            self.items.clear();
+        }
         self.disk = DiskSpace::of_home();
         self.status = if failed.is_empty() {
             "Moved to Trash. ✔".into()
@@ -250,15 +301,19 @@ impl App {
         }
     }
 
-    /// Keeps the menu bar's numbers fresh and handles its Open / Quit items.
+    /// Keeps the menu bar's numbers fresh, warns when space runs low, and handles its items.
     fn drive_menu_bar(&mut self, ctx: &egui::Context) {
-        let Some(menu_bar) = &self.menu_bar else {
+        let Some(action) = self.menu_bar.as_ref().map(MenuBar::poll) else {
             return;
         };
-        match menu_bar.poll() {
-            Some(MenuAction::Open) => {
+        match action {
+            Some(action @ (MenuAction::Open | MenuAction::SmartScan)) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if matches!(action, MenuAction::SmartScan) && !self.is_scanning() {
+                    self.select_tab(Tab::Smart);
+                    self.start_scan();
+                }
             }
             Some(MenuAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             None => {}
@@ -267,8 +322,21 @@ impl App {
             self.disk = DiskSpace::of_home();
             self.disk_read_at = self.now;
         }
+        if let Some(disk) = self.disk
+            && system::low_space_alert(disk.available, &mut self.low_space_warned)
+        {
+            system::notify(
+                "Your disk is almost full",
+                &format!(
+                    "Only {} free. Run Smart Scan from the menu bar to clean up.",
+                    format_size(disk.available)
+                ),
+            );
+        }
         let shown = Some((self.disk, self.trashed));
-        if self.menu_bar_shown != shown {
+        if let Some(menu_bar) = &self.menu_bar
+            && self.menu_bar_shown != shown
+        {
             menu_bar.update(self.disk, self.trashed);
             self.menu_bar_shown = shown;
         }
@@ -289,6 +357,7 @@ impl App {
             if let Some(tab) = shot.tab {
                 self.select_tab(tab);
             }
+            self.uninstall_app = shot.app.clone().map(PathBuf::from);
             if shot.scan {
                 self.start_scan();
             }
@@ -326,17 +395,52 @@ impl App {
             Tab::Unused => pages::scan_controls::folder_options(
                 ui,
                 &mut self.folder,
-                Some(&mut self.unused_days),
+                Some(Setting::DaysUnused(&mut self.unused_days)),
                 busy,
             ),
             Tab::Duplicates => {
                 pages::scan_controls::folder_options(ui, &mut self.folder, None, busy)
+            }
+            Tab::DevJunk => pages::scan_controls::folder_options(
+                ui,
+                &mut self.projects_folder,
+                Some(Setting::DaysUnused(&mut self.unused_days)),
+                busy,
+            ),
+            Tab::LargeFiles => pages::scan_controls::folder_options(
+                ui,
+                &mut self.large_folder,
+                Some(Setting::MinSizeMb(&mut self.large_min_mb)),
+                busy,
+            ),
+            Tab::Uninstall => {
+                if let Some(app) = &self.uninstall_app
+                    && pages::uninstaller::detail_header(ui, app, busy)
+                {
+                    self.uninstall_app = None;
+                    self.items.clear();
+                    self.status = READY.into();
+                }
             }
             Tab::Smart | Tab::Caches | Tab::Logs => {}
         }
         let progress = self.pending_scan.as_ref().map(|s| s.progress.snapshot());
         pages::scan_controls::status(ui, progress, &self.status);
 
+        if tab == Tab::Uninstall && self.uninstall_app.is_none() {
+            if !self.apps.is_empty() {
+                let apps = entrance(ui.ctx(), self.results_since);
+                ui.multiply_opacity(apps);
+                if let Some(app) =
+                    pages::uninstaller::app_list(ui, &self.apps, &mut self.app_filter)
+                    && !busy
+                {
+                    self.uninstall_app = Some(app);
+                    self.start_scan();
+                }
+            }
+            return;
+        }
         if self.items.is_empty() {
             if !busy {
                 empty_state(
@@ -393,6 +497,7 @@ impl eframe::App for App {
                 let clicked = SideNav {
                     title: "Clean Your Mac",
                     subtitle: "Free up disk space",
+                    version: concat!("v", env!("CARGO_PKG_VERSION")),
                     logo: self.logo.as_ref(),
                     items: &items,
                     selected: Tab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0),

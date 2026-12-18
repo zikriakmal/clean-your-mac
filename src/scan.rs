@@ -27,7 +27,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn new(path: PathBuf, size: u64, is_dir: bool) -> Self {
+    pub(crate) fn new(path: PathBuf, size: u64, is_dir: bool) -> Self {
         Self {
             path,
             size,
@@ -121,6 +121,110 @@ pub fn logs(progress: &Progress) -> Vec<Item> {
     entries_with_sizes(&home().join("Library/Logs"), progress)
 }
 
+/// Developer tool caches under home that the tools rebuild on demand, and whether they're
+/// safe enough to pre-select.
+const DEV_CACHES: [(&str, bool); 12] = [
+    ("Library/Developer/Xcode/DerivedData", true),
+    ("Library/Developer/Xcode/iOS DeviceSupport", true),
+    // Needed to symbolicate crash reports of builds you shipped.
+    ("Library/Developer/Xcode/Archives", false),
+    ("Library/Developer/CoreSimulator/Caches", true),
+    ("Library/Caches/Homebrew", true),
+    ("Library/Caches/Yarn", true),
+    ("Library/Caches/pip", true),
+    ("Library/Caches/CocoaPods", true),
+    ("Library/Caches/go-build", true),
+    (".npm/_cacache", true),
+    (".gradle/caches", true),
+    (".cargo/registry/cache", true),
+];
+/// Build-output folder names, and the file that marks the folder next to them as a project.
+const BUILD_DIRS: [(&str, &str); 2] = [("node_modules", "package.json"), ("target", "Cargo.toml")];
+/// How deep to look for projects; keeps the walk quick on big home folders.
+const PROJECT_DEPTH: usize = 6;
+
+/// Developer tool caches, plus `node_modules` / Rust `target` folders under `projects`
+/// that haven't changed since `cutoff` (reinstall or rebuild them when needed).
+pub fn developer_junk(projects: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<Item> {
+    developer_junk_in(&home(), projects, cutoff, progress)
+}
+
+fn developer_junk_in(
+    home: &Path,
+    projects: &Path,
+    cutoff: SystemTime,
+    progress: &Progress,
+) -> Vec<Item> {
+    let caches: Vec<_> = DEV_CACHES
+        .iter()
+        .map(|(dir, select)| (home.join(dir), *select))
+        .filter(|(path, _)| path.exists())
+        .collect();
+
+    let mut builds = vec![];
+    let entries = top_level(projects);
+    progress.begin("Looking for project build folders", entries.len());
+    for path in entries {
+        if progress.is_cancelled() {
+            return vec![];
+        }
+        find_build_dirs(&path, PROJECT_DEPTH, progress, &mut builds);
+        progress.advance(1);
+    }
+    builds.retain(|path: &PathBuf| {
+        fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < cutoff)
+    });
+
+    let pre_select: HashSet<_> = caches.iter().filter(|c| c.1).map(|c| c.0.clone()).collect();
+    let paths = caches.into_iter().map(|c| c.0).chain(builds).collect();
+    let mut found = measure_each(paths, progress);
+    for item in &mut found {
+        item.selected = pre_select.contains(&item.path);
+    }
+    found
+}
+
+/// Collects build-output folders under `dir`, without looking inside them.
+fn find_build_dirs(dir: &Path, depth: usize, progress: &Progress, found: &mut Vec<PathBuf>) {
+    let Some(name) = dir.file_name().map(|n| n.to_string_lossy()) else {
+        return;
+    };
+    let is_plain_dir = fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    let skip = name.starts_with('.') || name == "Library" || dir.extension().is_some();
+    if depth == 0 || !is_plain_dir || skip || progress.is_cancelled() {
+        return;
+    }
+    let parent = dir.parent().unwrap_or(dir);
+    if BUILD_DIRS
+        .iter()
+        .any(|(build, marker)| name == *build && parent.join(marker).exists())
+    {
+        found.push(dir.to_path_buf());
+        return;
+    }
+    for child in top_level(dir) {
+        find_build_dirs(&child, depth - 1, progress, found);
+    }
+}
+
+/// Files under `dir` of at least `min_size` bytes.
+pub fn large_files(dir: &Path, min_size: u64, progress: &Progress) -> Vec<Item> {
+    let mut found = vec![];
+    walk_files_with_progress(
+        dir,
+        "Looking for large files",
+        progress,
+        &mut |path, meta| {
+            if meta.len() >= min_size {
+                found.push(Item::new(path, meta.len(), false));
+            }
+        },
+    );
+    found
+}
+
 /// Files under `dir` not modified or accessed since `cutoff`.
 pub fn unused_files(dir: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<Item> {
     let mut found = vec![];
@@ -133,8 +237,6 @@ pub fn unused_files(dir: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<
     found
 }
 
-/// Files under `dir` with identical contents, grouped and listed group by group.
-/// The oldest copy in each group is left unselected (kept); the other copies are pre-selected.
 /// Smart Scan categories, in the order they're scanned and shown.
 pub const CACHES: &str = "Caches";
 pub const LOGS: &str = "Logs";
@@ -171,6 +273,8 @@ pub fn smart_scan(downloads: &Path, cutoff: SystemTime, progress: &Progress) -> 
     found
 }
 
+/// Files under `dir` with identical contents, grouped and listed group by group.
+/// The oldest copy in each group is left unselected (kept); the other copies are pre-selected.
 pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
     // Step 1: same size is a cheap first filter. Hard links share an inode, so they are one file, not copies.
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
@@ -281,7 +385,7 @@ fn entries_with_sizes(dir: &Path, progress: &Progress) -> Vec<Item> {
 }
 
 /// Measures each path, one progress unit per path.
-fn measure_each(paths: Vec<PathBuf>, progress: &Progress) -> Vec<Item> {
+pub(crate) fn measure_each(paths: Vec<PathBuf>, progress: &Progress) -> Vec<Item> {
     progress.begin("Measuring folders", paths.len());
     paths
         .into_iter()
@@ -426,6 +530,61 @@ mod tests {
         assert_eq!(size_of(&dir, &Progress::default()), 3 + 5 + 1);
         assert_eq!(progress.snapshot().total, 3); // new.txt, sub, Foo.app
         assert_finished(&progress);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_old_build_folders_and_large_files() {
+        let dir = temp_dir("dev");
+        fs::create_dir_all(dir.join("web/node_modules/left-pad")).unwrap();
+        fs::write(dir.join("web/package.json"), "{}").unwrap();
+        fs::create_dir_all(dir.join("rust/target/debug")).unwrap();
+        fs::write(dir.join("rust/Cargo.toml"), "").unwrap();
+        fs::write(dir.join("rust/target/debug/app"), vec![0u8; 2000]).unwrap();
+        fs::create_dir_all(dir.join("notes/target")).unwrap(); // no Cargo.toml: not a build folder
+
+        let progress = Progress::default();
+        let mine = |found: Vec<Item>| -> Vec<String> {
+            let mut names: Vec<_> = found
+                .iter()
+                .filter(|i| i.path.starts_with(&dir))
+                .map(|i| i.path.strip_prefix(&dir).unwrap().display().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        fs::create_dir_all(dir.join("home/Library/Developer/Xcode/DerivedData/App-x")).unwrap();
+        fs::create_dir_all(dir.join("home/Library/Developer/Xcode/Archives")).unwrap();
+        let home = dir.join("home");
+
+        // Everything is brand new, so no build folder is old enough yet...
+        let past = SystemTime::now() - Duration::from_secs(86_400);
+        let found = developer_junk_in(&home, &dir, past, &progress);
+        let summary: Vec<_> = found.iter().map(|i| (i.name(), i.selected)).collect();
+        assert_eq!(
+            summary,
+            [
+                ("DerivedData".to_string(), true),
+                ("Archives".to_string(), false)
+            ]
+        );
+        // ...but with a cutoff in the future both build folders count.
+        let future = SystemTime::now() + Duration::from_secs(86_400);
+        let found = developer_junk_in(&home, &dir, future, &progress);
+        assert_eq!(
+            mine(found),
+            [
+                "home/Library/Developer/Xcode/Archives",
+                "home/Library/Developer/Xcode/DerivedData",
+                "rust/target",
+                "web/node_modules"
+            ]
+        );
+        assert_finished(&progress);
+
+        let big = large_files(&dir, 1000, &progress);
+        assert_eq!(mine(big), ["rust/target/debug/app"]);
 
         fs::remove_dir_all(&dir).unwrap();
     }
