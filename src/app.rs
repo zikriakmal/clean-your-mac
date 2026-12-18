@@ -100,6 +100,9 @@ pub struct App {
     update: Option<String>,
     update_check: Option<Receiver<Option<String>>>,
     update_checked_at: Option<Instant>,
+    /// Started by the login item. eframe shows the window only after its first frames, which
+    /// unhides the app, so the hide is repeated for the first 3 s.
+    pub hide_on_start: bool,
     /// Set by the menu bar's Quit, so closing really quits instead of minimizing.
     quitting: bool,
     #[cfg(debug_assertions)]
@@ -141,6 +144,7 @@ impl App {
             update_check: None,
             update_checked_at: None,
             quitting: false,
+            hide_on_start: false,
             #[cfg(debug_assertions)]
             shot: crate::devshot::Shot::from_env(),
         }
@@ -436,6 +440,7 @@ impl App {
         };
         match action {
             Some(action @ (MenuAction::Open | MenuAction::SmartScan)) => {
+                system::show_app();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 if matches!(action, MenuAction::SmartScan) && !self.is_scanning() {
@@ -631,14 +636,24 @@ impl App {
 impl eframe::App for App {
     /// Runs before every frame and also while the window is minimized.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        // With the menu bar item, closing the window keeps the app running (in the Dock, so its
-        // icon brings the window back). ⌘Q and the menu's Quit still quit.
+        // With the menu bar item, closing the window hides the app instead of quitting, so the
+        // menu bar keeps working; the Dock icon brings it back. ⌘Q and the menu's Quit still quit.
+        if self.hide_on_start {
+            if self.disk_read_at.elapsed() > Duration::from_secs(3) {
+                self.hide_on_start = false;
+            } else {
+                if !system::is_app_hidden() {
+                    system::hide_app();
+                }
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         if self.menu_bar.is_some()
             && !self.quitting
             && ctx.input(|i| i.viewport().close_requested())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            system::hide_app();
         }
         self.drive_menu_bar(ctx);
     }

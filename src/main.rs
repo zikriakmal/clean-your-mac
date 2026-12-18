@@ -48,11 +48,8 @@ fn main() -> eframe::Result {
             if let Some(storage) = cc.storage {
                 app.restore(storage);
             }
-            // Started by "Open at Login": wait in the Dock instead of covering the desktop.
-            if std::env::args().any(|a| a == system::START_HIDDEN) {
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
+            // Started by "Open at Login": stay out of the way until opened from the Dock or menu bar.
+            app.hide_on_start = std::env::args().any(|a| a == system::START_HIDDEN);
             Ok(Box::new(app))
         }),
     )

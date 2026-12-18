@@ -29,7 +29,7 @@
 - **Real sizes.** Sizes are the space files actually take on disk, like Finder shows, so sparse and compressed files aren't overstated and hard links count once.
 - **Low-space alert.** When free space drops below 10 GB, you get a macOS notification and the menu bar shows ⚠. Its menu has a **Smart Scan…** shortcut.
 - **Menu bar summary.** While the app runs, free space shows in the macOS menu bar. Click it to see used, free and total space, open the app, or turn on **Open at Login**.
-- **Stays running.** Closing the window keeps the app in the Dock, so the menu bar and low-space alert keep working. Click the Dock icon to bring it back; ⌘Q or **Quit** in the menu bar quits.
+- **Stays running.** Closing the window hides the app instead of quitting, so the menu bar and low-space alert keep working. Click the Dock icon or **Open** in the menu bar to bring it back; ⌘Q or **Quit** in the menu bar quits.
 - **Remembers your settings.** Folders, days, minimum size and the window size are kept between launches.
 - **Update check.** Once a day the app asks GitHub for the latest release (nothing else is sent). When there's a newer version, a link appears under the version number and in the menu bar menu.
 - **Full Disk Access hint.** If macOS is hiding protected folders from the app, a banner says so and opens the right Settings page.

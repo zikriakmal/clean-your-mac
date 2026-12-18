@@ -11,5 +11,9 @@ rfd = "0.18.0"
 trash = "5.4.2"
 tray-icon = "0.28.0"
 
+# Hiding the app (like ⌘H) when its window is closed; eframe has no command for it.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder"] }
+
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["eframe"] }

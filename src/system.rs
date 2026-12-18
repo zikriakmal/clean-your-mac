@@ -53,7 +53,7 @@ pub fn open_full_disk_access_settings() {
         .spawn();
 }
 
-/// LaunchAgent that starts the app (minimized) at login. A plain file: no permission prompt.
+/// LaunchAgent that starts the app (hidden) at login. A plain file: no permission prompt.
 fn login_agent() -> PathBuf {
     home().join("Library/LaunchAgents/local.clean-your-mac.plist")
 }
@@ -91,7 +91,26 @@ pub fn set_open_at_login(on: bool) -> std::io::Result<()> {
     )
 }
 
-/// Argument the login item passes, so the app starts in the Dock instead of over your desktop.
+/// Hides the whole app, like ⌘H. Unlike hiding only the window, macOS brings a hidden app
+/// back by itself when its Dock icon is clicked or it's opened again from Finder.
+pub fn hide_app() {
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main_thread).hide(None);
+    }
+}
+
+pub fn is_app_hidden() -> bool {
+    objc2::MainThreadMarker::new()
+        .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isHidden())
+}
+
+pub fn show_app() {
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main_thread).unhide(None);
+    }
+}
+
+/// Argument the login item passes, so the app starts hidden instead of over your desktop.
 pub const START_HIDDEN: &str = "--hidden";
 
 pub fn home() -> PathBuf {
