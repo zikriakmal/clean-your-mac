@@ -1,0 +1,385 @@
+//! Finding things to clean: walking folders, measuring sizes, spotting unused and duplicate files.
+
+use crate::system::home;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, Metadata};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::SystemTime;
+
+/// Bytes read for the quick first-pass duplicate check.
+const PREFIX_BYTES: u64 = 64 * 1024;
+
+/// A file or folder found by a scan.
+pub struct Item {
+    pub path: PathBuf,
+    pub size: u64,
+    pub is_dir: bool,
+    pub selected: bool,
+    /// Which set of identical files this belongs to (duplicate scan only).
+    pub group: Option<usize>,
+}
+
+impl Item {
+    fn new(path: PathBuf, size: u64, is_dir: bool) -> Self {
+        Self {
+            path,
+            size,
+            is_dir,
+            selected: false,
+            group: None,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into()
+    }
+
+    pub fn parent(&self) -> String {
+        self.path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// Live progress of a scan, written by the scan thread and read by the UI.
+#[derive(Default)]
+pub struct Progress {
+    step: Mutex<&'static str>,
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+/// A point-in-time copy of `Progress` for drawing.
+pub struct ProgressSnapshot {
+    pub step: &'static str,
+    pub done: u64,
+    pub total: u64,
+}
+
+impl ProgressSnapshot {
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.done as f32 / self.total as f32).min(1.0)
+        }
+    }
+}
+
+impl Progress {
+    /// Starts a new step made of `total` units of work.
+    fn begin(&self, step: &'static str, total: usize) {
+        *self.step.lock().unwrap_or_else(|e| e.into_inner()) = step;
+        self.done.store(0, Relaxed);
+        self.total.store(total as u64, Relaxed);
+    }
+
+    fn advance(&self, units: usize) {
+        self.done.fetch_add(units as u64, Relaxed);
+    }
+
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        let step = *self.step.lock().unwrap_or_else(|e| e.into_inner());
+        ProgressSnapshot {
+            step: if step.is_empty() { "Starting" } else { step },
+            done: self.done.load(Relaxed),
+            total: self.total.load(Relaxed),
+        }
+    }
+}
+
+/// One item per app cache folder in ~/Library/Caches.
+pub fn app_caches(progress: &Progress) -> Vec<Item> {
+    entries_with_sizes(&home().join("Library/Caches"), progress)
+}
+
+/// One item per entry in ~/Library/Logs.
+pub fn logs(progress: &Progress) -> Vec<Item> {
+    entries_with_sizes(&home().join("Library/Logs"), progress)
+}
+
+/// Files under `dir` not modified or accessed since `cutoff`.
+pub fn unused_files(dir: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<Item> {
+    let mut found = vec![];
+    walk_files_with_progress(dir, "Checking files", progress, &mut |path, meta| {
+        let last_used = meta.modified().into_iter().chain(meta.accessed()).max();
+        if last_used.is_some_and(|t| t < cutoff) {
+            found.push(Item::new(path, meta.len(), false));
+        }
+    });
+    found
+}
+
+/// Files under `dir` with identical contents, grouped and listed group by group.
+/// The oldest copy in each group is left unselected (kept); the other copies are pre-selected.
+pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
+    // Step 1: same size is a cheap first filter. Hard links share an inode, so they are one file, not copies.
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut seen_inodes = HashSet::new();
+    walk_files_with_progress(dir, "Finding files", progress, &mut |path, meta| {
+        if meta.len() > 0 && seen_inodes.insert((meta.dev(), meta.ino())) {
+            by_size.entry(meta.len()).or_default().push(path);
+        }
+    });
+    let same_size: Vec<(u64, Vec<PathBuf>)> = by_size
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .collect();
+
+    // Step 2: compare the first 64 KB.
+    progress.begin("Comparing file starts", count(&same_size));
+    let mut same_start = vec![];
+    for (size, paths) in same_size {
+        let groups = group_by(paths, |p| {
+            progress.advance(1);
+            hash_file(p, PREFIX_BYTES)
+        });
+        same_start.extend(groups.into_iter().map(|g| (size, g)));
+    }
+
+    // Step 3: compare full contents. Files no bigger than the prefix were already fully compared.
+    progress.begin("Comparing full contents", count(&same_start));
+    let mut found = vec![];
+    for (size, paths) in same_start {
+        let groups = if size <= PREFIX_BYTES {
+            progress.advance(paths.len());
+            vec![paths]
+        } else {
+            // shortcut: identical = same 64-bit hash of the full contents; a byte-by-byte compare would rule out hash collisions entirely.
+            group_by(paths, |p| {
+                progress.advance(1);
+                hash_file(p, u64::MAX)
+            })
+        };
+        for mut copies in groups {
+            copies.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+            let group = found.len();
+            for (i, path) in copies.into_iter().enumerate() {
+                let mut item = Item::new(path, size, false);
+                item.selected = i > 0;
+                item.group = Some(group);
+                found.push(item);
+            }
+        }
+    }
+    found
+}
+
+/// Sizes of the big folders in a typical home, for the disk overview.
+pub fn main_folders(progress: &Progress) -> Vec<Item> {
+    let home = home();
+    let mut folders = vec![PathBuf::from("/Applications")];
+    folders.extend(
+        [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Movies",
+            "Music",
+            "Pictures",
+            "Library",
+            ".Trash",
+        ]
+        .map(|d| home.join(d)),
+    );
+    folders.retain(|p| p.exists());
+    measure_each(folders, progress)
+}
+
+/// Total size of a file or folder; symlinks are not followed.
+pub fn size_of(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|e| size_of(&e.path())).sum())
+        .unwrap_or(0)
+}
+
+/// Each top-level entry of `dir` with its total size.
+fn entries_with_sizes(dir: &Path, progress: &Progress) -> Vec<Item> {
+    measure_each(top_level(dir), progress)
+}
+
+/// Measures each path, one progress unit per path.
+fn measure_each(paths: Vec<PathBuf>, progress: &Progress) -> Vec<Item> {
+    progress.begin("Measuring folders", paths.len());
+    paths
+        .into_iter()
+        .map(|path| {
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let item = Item::new(path.clone(), size_of(&path), is_dir);
+            progress.advance(1);
+            item
+        })
+        .collect()
+}
+
+fn top_level(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+fn count(groups: &[(u64, Vec<PathBuf>)]) -> usize {
+    groups.iter().map(|(_, paths)| paths.len()).sum()
+}
+
+/// Like `walk_files`, with one progress unit per top-level entry of `dir`.
+fn walk_files_with_progress(
+    dir: &Path,
+    step: &'static str,
+    progress: &Progress,
+    visit: &mut impl FnMut(PathBuf, &Metadata),
+) {
+    let entries = top_level(dir);
+    progress.begin(step, entries.len());
+    for path in entries {
+        visit_path(path, visit);
+        progress.advance(1);
+    }
+}
+
+/// Calls `visit` for every regular file under `dir`.
+fn walk_files(dir: &Path, visit: &mut impl FnMut(PathBuf, &Metadata)) {
+    for path in top_level(dir) {
+        visit_path(path, visit);
+    }
+}
+
+/// Visits a file, or walks into a folder. Skips hidden entries, symlinks and app bundles.
+fn visit_path(path: PathBuf, visit: &mut impl FnMut(PathBuf, &Metadata)) {
+    let hidden = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if hidden {
+        return;
+    }
+    if meta.is_dir() {
+        // Dirs with an extension are macOS bundles (.app, .photoslibrary); removing files inside breaks them.
+        if path.extension().is_none() {
+            walk_files(&path, visit);
+        }
+    } else if meta.is_file() {
+        visit(path, &meta);
+    }
+}
+
+/// Splits `paths` by `key`, keeping only groups with 2+ members. Unreadable files are dropped.
+fn group_by(paths: Vec<PathBuf>, mut key: impl FnMut(&Path) -> Option<u64>) -> Vec<Vec<PathBuf>> {
+    let mut groups: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    for path in paths {
+        if let Some(k) = key(&path) {
+            groups.entry(k).or_default().push(path);
+        }
+    }
+    groups.into_values().filter(|g| g.len() > 1).collect()
+}
+
+/// Hash of the first `limit` bytes of a file.
+fn hash_file(path: &Path, limit: u64) -> Option<u64> {
+    let mut reader = File::open(path).ok()?.take(limit);
+    let mut hasher = DefaultHasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            return Some(hasher.finish());
+        }
+        hasher.write(&buf[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{File, FileTimes};
+    use std::time::Duration;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mac-cleaner-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_age(path: &Path, days: u64) {
+        let t = SystemTime::now() - Duration::from_secs(days * 86_400);
+        let times = FileTimes::new().set_accessed(t).set_modified(t);
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+
+    fn assert_finished(progress: &Progress) {
+        let snap = progress.snapshot();
+        assert_eq!(snap.done, snap.total, "step {:?} did not finish", snap.step);
+    }
+
+    #[test]
+    fn finds_only_old_files_and_sizes_dirs() {
+        let dir = temp_dir("unused");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("Foo.app")).unwrap();
+        fs::write(dir.join("new.txt"), "new").unwrap();
+        fs::write(dir.join("sub/old.txt"), "old!!").unwrap();
+        fs::write(dir.join("Foo.app/old_in_bundle"), "x").unwrap();
+        set_age(&dir.join("sub/old.txt"), 200);
+        set_age(&dir.join("Foo.app/old_in_bundle"), 200);
+
+        let progress = Progress::default();
+        let cutoff = SystemTime::now() - Duration::from_secs(90 * 86_400);
+        let found = unused_files(&dir, cutoff, &progress);
+        let names: Vec<_> = found.iter().map(Item::name).collect();
+        assert_eq!(names, ["old.txt"]);
+        assert_eq!(size_of(&dir), 3 + 5 + 1);
+        assert_eq!(progress.snapshot().total, 3); // new.txt, sub, Foo.app
+        assert_finished(&progress);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_duplicates_and_keeps_oldest() {
+        let dir = temp_dir("dupes");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+        fs::write(dir.join("sub/b.txt"), "hello").unwrap();
+        fs::write(dir.join("c.txt"), "world").unwrap(); // same size, different content
+        fs::write(dir.join("empty1"), "").unwrap();
+        fs::write(dir.join("empty2"), "").unwrap();
+        fs::hard_link(dir.join("c.txt"), dir.join("c_link.txt")).unwrap();
+        set_age(&dir.join("sub/b.txt"), 10);
+
+        let progress = Progress::default();
+        let found = duplicates(&dir, &progress);
+        let summary: Vec<_> = found.iter().map(|i| (i.name(), i.selected)).collect();
+        assert_eq!(
+            summary,
+            [("b.txt".to_string(), false), ("a.txt".to_string(), true)]
+        );
+        assert!(found.iter().all(|i| i.group == Some(0)));
+        assert_finished(&progress);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -1,0 +1,34 @@
+//! Clean Your Mac: finds caches, logs and old files you can move to the Trash.
+
+mod app;
+mod scan;
+mod system;
+mod tab;
+mod theme;
+mod views;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1000.0, 680.0])
+        .with_min_inner_size([620.0, 460.0]);
+    // Dock icon when run with `cargo run`; the bundled .app uses assets/AppIcon.icns.
+    if let Some(icon) = icon.clone() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Clean Your Mac",
+        options,
+        Box::new(|cc| {
+            theme::apply(&cc.egui_ctx);
+            let logo = icon.map(|icon| views::sidebar::load_logo(&cc.egui_ctx, &icon));
+            Ok(Box::new(app::App::new(logo)))
+        }),
+    )
+}

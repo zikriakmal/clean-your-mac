@@ -1,0 +1,57 @@
+//! The sections listed in the sidebar.
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tab {
+    Caches,
+    Logs,
+    Unused,
+    Duplicates,
+    Disk,
+}
+
+impl Tab {
+    /// Sidebar order.
+    pub const ALL: [Tab; 5] = [
+        Tab::Caches,
+        Tab::Logs,
+        Tab::Unused,
+        Tab::Duplicates,
+        Tab::Disk,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Caches => "App Caches",
+            Tab::Logs => "Logs",
+            Tab::Unused => "Unused Files",
+            Tab::Duplicates => "Duplicates",
+            Tab::Disk => "Disk Overview",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Tab::Caches => "🗄",
+            Tab::Logs => "📜",
+            Tab::Unused => "⏳",
+            Tab::Duplicates => "📑",
+            Tab::Disk => "💽",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Tab::Caches => {
+                "Temporary data apps keep in ~/Library/Caches. Safe to remove; apps rebuild it."
+            }
+            Tab::Logs => "Diagnostic logs in ~/Library/Logs that pile up over time.",
+            Tab::Unused => "Files you haven't opened or changed in a long time.",
+            Tab::Duplicates => {
+                "Files with identical contents. The oldest copy of each is kept; the other copies are pre-selected."
+            }
+            Tab::Disk => {
+                "How full your disk is, and which of your main folders take the most space."
+            }
+        }
+    }
+}
