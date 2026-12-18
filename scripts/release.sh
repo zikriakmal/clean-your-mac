@@ -35,9 +35,14 @@ cargo fmt --check
 cargo clippy -q --all-targets -- -D warnings
 cargo test -q
 
-git commit -q -am "chore: release $TAG"
+# Releasing the version Cargo.toml already has (e.g. the first release) needs no commit.
+UNDO="git tag -d $TAG"
+if ! git diff --quiet; then
+    git commit -q -am "chore: release $TAG"
+    UNDO="$UNDO && git reset --hard HEAD~1"
+fi
 git tag -a "$TAG" -m "Clean Your Mac $TAG"
-echo "Created commit and tag $TAG."
+echo "Tagged $TAG."
 
 printf "Push main and %s to origin now? This publishes the release. [y/N] " "$TAG"
 read -r answer
@@ -47,5 +52,5 @@ if [ "$answer" = y ] || [ "$answer" = Y ]; then
     echo "  https://github.com/zikriakmal/clean-your-mac/actions"
 else
     echo "Not pushed. When ready:  git push origin main $TAG"
-    echo "To undo:                 git tag -d $TAG && git reset --hard HEAD~1"
+    echo "To undo:                 $UNDO"
 fi
