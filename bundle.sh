@@ -25,4 +25,8 @@ cat > "$APP/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+# Seal the whole bundle: macOS can't match a Full Disk Access grant to an app whose signature
+# doesn't verify. Ad-hoc, so access must be granted again after each new build.
+codesign --force --sign - "target/Clean Your Mac.app"
+codesign --verify --strict "target/Clean Your Mac.app"
 echo "Built target/Clean Your Mac.app"
