@@ -17,4 +17,4 @@ Runs natively on both Apple Silicon and Intel Macs.
 - **Large Files, Unused Files and Duplicates** in any folder, with duplicates checked byte for byte
 - **Disk Overview** and a **menu bar** summary that warns when space runs low
 
-Nothing is deleted outright. Everything goes to the Trash, so **Put Back** in Finder still works.
+Nothing is deleted outright. Everything goes to the Trash and stays there until you empty it.

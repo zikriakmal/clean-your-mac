@@ -84,14 +84,21 @@ pub fn folder_options(
     ui.add_space(14.0);
 }
 
-/// Shown while the app lacks Full Disk Access. Returns true when Open Settings is clicked.
-pub fn full_disk_access_banner(ui: &mut egui::Ui) -> bool {
-    let mut clicked = false;
+pub enum AccessClick {
+    OpenSettings,
+    Reopen,
+}
+
+/// Shown while the app lacks Full Disk Access.
+pub fn full_disk_access_banner(ui: &mut egui::Ui) -> Option<AccessClick> {
+    let mut clicked = None;
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(RichText::new(icon::LOCK_KEY).size(18.0).color(theme::WARN));
             ui.vertical(|ui| {
+                // Leave room for the buttons, so the text wraps instead of running under them.
+                ui.set_max_width((ui.available_width() - 300.0).max(160.0));
                 ui.label(
                     RichText::new("Full Disk Access is off")
                         .strong()
@@ -100,14 +107,23 @@ pub fn full_disk_access_banner(ui: &mut egui::Ui) -> bool {
                 ui.label(
                     RichText::new(
                         "macOS hides some folders, so scans skip them and sizes may be low. \
-                         Turn on Clean Your Mac in Settings, then reopen the app.",
+                         Turn on Clean Your Mac in Settings, then reopen the app. Already on? \
+                         Remove it from the list and add it again.",
                     )
                     .small()
                     .color(theme::MUTED),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                clicked = Button::secondary("Open Settings").icon(icon::GEAR).show(ui);
+                if Button::secondary("Open Settings").icon(icon::GEAR).show(ui) {
+                    clicked = Some(AccessClick::OpenSettings);
+                }
+                if Button::secondary("Reopen app")
+                    .icon(icon::ARROW_CLOCKWISE)
+                    .show(ui)
+                {
+                    clicked = Some(AccessClick::Reopen);
+                }
             });
         });
     });

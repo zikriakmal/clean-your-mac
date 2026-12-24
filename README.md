@@ -32,8 +32,8 @@
 - **Stays running.** Closing the window hides the app instead of quitting, so the menu bar and low-space alert keep working. Click the Dock icon or **Open** in the menu bar to bring it back; ⌘Q or **Quit** in the menu bar quits.
 - **Remembers your settings.** Folders, days, minimum size and the window size are kept between launches.
 - **Update check.** Once a day the app asks GitHub for the latest release (nothing else is sent). When there's a newer version, a link appears under the version number and in the menu bar menu.
-- **Full Disk Access hint.** If macOS is hiding protected folders from the app, a banner says so and opens the right Settings page.
-- **Safe by design.** Nothing is deleted directly. Files go to the Trash through Finder, so **Put Back** works, and every Trash action asks you to confirm first.
+- **Full Disk Access hint.** If macOS is hiding protected folders from the app, a banner says so, opens the right Settings page, and goes away once access is on.
+- **Safe by design.** Nothing is deleted directly. Files go to the Trash and stay there until you empty it, and every Trash action asks you to confirm first.
 - **Live progress.** Every scan shows a percentage and can be cancelled at any time. Right-click any file to show it in Finder.
 
 | Developer Junk | App Uninstaller |
@@ -83,7 +83,7 @@ cargo test
 ```
 
 - **Scan tests** (`src/scan.rs`, `src/uninstall.rs`, `src/system.rs`) run each scan on temporary folders. They cover unused files, duplicates (including the byte-for-byte check), on-disk sizes, Smart Scan, developer junk, large files, cancelling, leftover matching, running-app detection and the low-space alert.
-- **UI tests** (`src/app/tests.rs`) use [egui_kittest](https://crates.io/crates/egui_kittest) to drive the real app headlessly through its accessibility tree. They click sidebar items, run a scan, press Cancel, and check that Move to Trash and Empty Trash ask before doing anything. They never actually trash files.
+- **UI tests** (`src/app/tests.rs`) use [egui_kittest](https://crates.io/crates/egui_kittest) to drive the real app headlessly through its accessibility tree. They click sidebar items, run a scan, press Cancel, and check that Move to Trash and Empty Trash ask before doing anything. They never actually trash files, except one test on throwaway folders that only runs with `cargo test -- --ignored`.
 
 CI runs all of them on every push.
 

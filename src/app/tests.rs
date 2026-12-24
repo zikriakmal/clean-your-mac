@@ -108,6 +108,37 @@ fn duplicate_scan_lists_copies_and_trash_asks_first() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Run with `cargo test -- --ignored`: it leaves two empty folders in your Trash.
+#[test]
+#[ignore]
+fn developer_junk_moves_to_trash() {
+    let dir = temp_dir("devjunk");
+    let caches = [dir.join(".npm/_cacache"), dir.join("DerivedData")];
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::Tab, "Developer Junk")
+        .click();
+    harness.run_steps(30);
+    for cache in &caches {
+        fs::create_dir_all(cache).unwrap();
+        let mut item = Item::new(cache.clone(), 1000, true);
+        item.selected = true;
+        harness.state_mut().items.push(item);
+    }
+    harness.run_steps(30);
+    harness.get_by_label("Move to Trash").click();
+    harness.run_steps(10);
+    // The dialog's button is drawn after the action bar's.
+    let buttons: Vec<_> = harness.get_all_by_label("Move to Trash").collect();
+    buttons[buttons.len() - 1].click();
+    harness.run_steps(10);
+
+    assert!(harness.query_by_label("Moved to Trash.").is_some());
+    assert!(harness.state().items.is_empty());
+    assert!(caches.iter().all(|c| !c.exists()));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn cancel_button_stops_a_running_scan() {
     let mut harness = harness();
@@ -127,6 +158,23 @@ fn cancel_button_stops_a_running_scan() {
     assert!(!harness.state().is_scanning());
     assert!(harness.query_by_label("Scan cancelled.").is_some());
     assert!(harness.query_by_label("Scan").is_some());
+}
+
+#[test]
+fn access_banner_goes_away_once_access_is_granted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("access");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut harness = harness();
+    harness.state_mut().protected_folder = dir.clone();
+    harness.state_mut().full_disk_access = false;
+    harness.run_steps(90);
+    assert!(harness.query_by_label("Full Disk Access is off").is_some());
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    harness.run_steps(90); // past the once-a-second check, without a scan
+    assert!(harness.query_by_label("Full Disk Access is off").is_none());
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

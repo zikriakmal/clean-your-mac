@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use trash::TrashContext;
+use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
 /// Below this much free space the menu bar warns and a notification is shown.
 pub const LOW_SPACE: u64 = 10 * 1024 * 1024 * 1024;
@@ -38,10 +40,10 @@ pub fn notify(title: &str, message: &str) {
 }
 
 /// Without Full Disk Access macOS hides some folders (Mail, Safari, other apps' data) and
-/// scans silently skip them. ~/Library/Safari is protected on every Mac, so it's the probe.
-pub fn has_full_disk_access() -> bool {
+/// scans silently skip them. `protected` is a folder only readable with that access.
+pub fn has_full_disk_access(protected: &Path) -> bool {
     !matches!(
-        std::fs::read_dir(home().join("Library/Safari")),
+        std::fs::read_dir(protected),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
     )
 }
@@ -51,6 +53,19 @@ pub fn open_full_disk_access_settings() {
     let _ = Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
         .spawn();
+}
+
+/// Starts a fresh copy of the app once this one has had a second to quit.
+pub fn reopen_after_quit() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let bundle = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"));
+    Command::new("sh")
+        .args(["-c", "sleep 1; exec open -n \"$0\""])
+        .arg(bundle.unwrap_or(&exe))
+        .spawn()
+        .map(drop)
 }
 
 /// LaunchAgent that starts the app (hidden) at login. A plain file: no permission prompt.
@@ -117,14 +132,22 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
 
-/// Moves `paths` to the Trash through Finder, so "Put Back" works. Returns the paths that failed.
+/// Moves `paths` to the Trash. Returns the paths that failed.
 pub fn move_to_trash(paths: &[&Path]) -> Vec<PathBuf> {
+    // The native call needs no permission; Finder needs the Automation one, and every file
+    // fails if that was declined. Finder can ask for an admin password though, so it gets the rest.
+    let mut native = TrashContext::new();
+    native.set_delete_method(DeleteMethod::NsFileManager);
+    let rest: Vec<&Path> = paths
+        .iter()
+        .copied()
+        .filter(|p| native.delete(p).is_err() && p.exists())
+        .collect();
     // One Finder call is far faster than one per file; retry singly only to find the failures.
-    if trash::delete_all(paths).is_ok() {
+    if rest.is_empty() || trash::delete_all(&rest).is_ok() {
         return vec![];
     }
-    paths
-        .iter()
+    rest.iter()
         .filter(|p| p.exists() && trash::delete(p).is_err())
         .map(|p| p.to_path_buf())
         .collect()

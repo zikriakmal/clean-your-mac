@@ -10,7 +10,7 @@ use crate::menu_bar::{MenuAction, MenuBar};
 use crate::pages::uninstaller::DetailClick;
 use crate::pages::{
     self,
-    scan_controls::{ScanClick, Setting},
+    scan_controls::{AccessClick, ScanClick, Setting},
 };
 use crate::scan::{self, Item, Progress};
 use crate::system::{self, DiskSpace};
@@ -76,8 +76,11 @@ pub struct App {
     /// Whether that app is running, and when that was last checked.
     app_running: bool,
     app_running_at: f64,
-    /// Checked at launch and before every scan; a banner explains what's missed without it.
+    /// Checked at launch, before every scan and while the banner shows; it explains what's missed without it.
     full_disk_access: bool,
+    /// Readable only with Full Disk Access: ~/Library/Safari, protected on every Mac.
+    protected_folder: PathBuf,
+    access_checked_at: f64,
     /// Set once the low-space notification was shown, until space recovers.
     low_space_warned: bool,
     status: String,
@@ -111,6 +114,7 @@ pub struct App {
 
 impl App {
     pub fn new(logo: Option<egui::TextureHandle>, menu_bar: Option<MenuBar>) -> Self {
+        let protected_folder = system::home().join("Library/Safari");
         Self {
             tab: Tab::Smart,
             items: vec![],
@@ -128,7 +132,9 @@ impl App {
             app_running: false,
             app_running_at: f64::NEG_INFINITY,
             low_space_warned: false,
-            full_disk_access: system::has_full_disk_access(),
+            full_disk_access: system::has_full_disk_access(&protected_folder),
+            protected_folder,
+            access_checked_at: 0.0,
             status: READY.into(),
             disk: DiskSpace::of_home(),
             trashed: 0,
@@ -195,7 +201,7 @@ impl App {
     }
 
     fn start_scan(&mut self) {
-        self.full_disk_access = system::has_full_disk_access();
+        self.full_disk_access = system::has_full_disk_access(&self.protected_folder);
         let cutoff = SystemTime::now() - Duration::from_secs(self.unused_days * SECS_PER_DAY);
         match self.tab {
             Tab::Smart => {
@@ -316,7 +322,7 @@ impl App {
         }
         self.disk = DiskSpace::of_home();
         self.status = if failed.is_empty() {
-            "Moved to Trash. ✔".into()
+            "Moved to Trash.".into()
         } else {
             format!(
                 "{} item(s) could not be moved (still listed).",
@@ -329,7 +335,7 @@ impl App {
         self.status = match system::empty_trash() {
             Ok(()) => {
                 self.trashed = 0;
-                "Trash emptied. ✔".into()
+                "Trash emptied.".into()
             }
             Err(e) => format!("Could not empty the Trash: {e}"),
         };
@@ -343,7 +349,7 @@ impl App {
                 let selected: Vec<u64> =
                     self.items.iter().filter(|i| i.selected).map(|i| i.size).collect();
                 let mut message = format!(
-                    "Move {} item(s) ({}) to the Trash? You can restore them with Put Back in Finder.",
+                    "Move {} item(s) ({}) to the Trash? They stay there until you empty it.",
                     selected.len(),
                     format_size(selected.iter().sum())
                 );
@@ -351,14 +357,16 @@ impl App {
                     && self.app_running
                 {
                     message += &format!(
-                        "\n\n⚠ {} is still running. It keeps running from the Trash until you quit it.",
+                        "\n\n{} {} is still running. It keeps running from the Trash until you quit it.",
+                        icon::WARNING,
                         uninstall::app_name(app)
                     );
                 }
                 let lost = groups_with_every_copy_selected(&self.items);
                 if lost > 0 {
                     message += &format!(
-                        "\n\n⚠ Every copy is selected for {lost} file(s), so no copy of them will be left outside the Trash."
+                        "\n\n{} Every copy is selected for {lost} file(s), so no copy of them will be left outside the Trash.",
+                        icon::WARNING
                     );
                 }
                 ("Move to Trash?", message, "Move to Trash")
@@ -579,11 +587,25 @@ impl App {
             }
             Tab::Smart | Tab::Caches | Tab::Logs => {}
         }
-        if !self.full_disk_access
-            && tab != Tab::Disk
-            && pages::scan_controls::full_disk_access_banner(ui)
-        {
-            system::open_full_disk_access_settings();
+        if !self.full_disk_access && tab != Tab::Disk {
+            // Access is switched on in System Settings, so look again while the banner shows.
+            if self.now - self.access_checked_at >= 1.0 {
+                self.full_disk_access = system::has_full_disk_access(&self.protected_folder);
+                self.access_checked_at = self.now;
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            match pages::scan_controls::full_disk_access_banner(ui) {
+                Some(AccessClick::OpenSettings) => system::open_full_disk_access_settings(),
+                // Closing the window only hides the app, so a real restart needs its own button.
+                Some(AccessClick::Reopen) => match system::reopen_after_quit() {
+                    Ok(()) => {
+                        self.quitting = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.status = format!("Could not reopen the app: {e}"),
+                },
+                None => {}
+            }
         }
         let progress = self.pending_scan.as_ref().map(|s| s.progress.snapshot());
         pages::scan_controls::status(ui, progress, &self.status);
