@@ -25,7 +25,7 @@
 - **Startup Items.** Shows what apps have set to start by themselves. Switch off the ones in your own account; for the ones installed for the whole Mac there's a shortcut to Login Items in System Settings.
 - **Large Files.** Lists every file over a size you choose (500 MB by default) in any folder.
 - **Duplicates.** Finds files with identical contents. It narrows down by size and hash, then confirms every match byte for byte, and skips hard links. The oldest copy of each file is kept and the other copies are pre-selected.
-- **Disk Overview.** See how full your disk is and what takes the most space, hidden folders included. Click a folder to look inside it.
+- **Disk Overview.** See how full your disk is and what takes the most space, hidden folders included. Click a folder to look inside it. Connected iPhones and network drives are left out.
 - **App Caches, Logs and Unused Files.** Browse `~/Library/Caches` and `~/Library/Logs` by size, or find files in any folder you haven't opened or changed for N days.
 - **Real sizes.** Sizes are the space files actually take on disk, like Finder shows, so sparse and compressed files aren't overstated and hard links count once.
 - **Low-space alert.** When free space drops below 10 GB, you get a macOS notification and the menu bar shows ⚠. Its menu has a **Smart Scan…** shortcut.

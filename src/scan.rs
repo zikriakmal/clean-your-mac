@@ -8,15 +8,16 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Bytes read for the quick first-pass duplicate check.
 const PREFIX_BYTES: u64 = 64 * 1024;
 /// Folders measured at the same time.
 const MEASURE_THREADS: usize = 6;
+const ICLOUD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A file or folder found by a scan.
 pub struct Item {
@@ -370,7 +371,7 @@ pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
 
 /// Applications and everything directly in the home folder, hidden folders included, for the disk overview.
 pub fn main_folders(progress: &Progress) -> Vec<Item> {
-    let mut paths = top_level(&home());
+    let mut paths = on_same_disk(&home());
     paths.push(PathBuf::from("/Applications"));
     measure_each(paths, progress)
 }
@@ -390,7 +391,7 @@ pub fn safe_to_clean(progress: &Progress) -> u64 {
 
 /// Total size of a file or folder; symlinks are not followed. Stops early (returning a partial size) if cancelled.
 pub fn size_of(path: &Path, progress: &Progress) -> u64 {
-    disk_usage(path, progress, &mut HashSet::new())
+    disk_usage(path, disks_of(path), progress, &mut HashSet::new())
 }
 
 /// Space a file really takes: sparse and compressed files count only their stored blocks,
@@ -400,8 +401,26 @@ fn on_disk(meta: &Metadata) -> u64 {
     meta.blocks() * 512
 }
 
+/// Ids of the disks a scan may enter: the one it starts on and the home folder's (they differ
+/// when it starts at `/`). Others can be mounted anywhere, even in ~/Library: connected
+/// iPhones, network drives. Their files take no space here and can take forever to list.
+type Disks = [u64; 2];
+
+fn disks_of(start: &Path) -> Disks {
+    let home_disk = fs::metadata(home()).map_or(0, |m| m.dev());
+    [
+        fs::metadata(start).map_or(home_disk, |m| m.dev()),
+        home_disk,
+    ]
+}
+
 /// `size_of`, counting a file with several hard links once (`seen` holds their inodes).
-fn disk_usage(path: &Path, progress: &Progress, seen: &mut HashSet<(u64, u64)>) -> u64 {
+fn disk_usage(
+    path: &Path,
+    disks: Disks,
+    progress: &Progress,
+    seen: &mut HashSet<(u64, u64)>,
+) -> u64 {
     if progress.is_cancelled() {
         return 0;
     }
@@ -412,19 +431,18 @@ fn disk_usage(path: &Path, progress: &Progress, seen: &mut HashSet<(u64, u64)>) 
         let linked_again = meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino()));
         return if linked_again { 0 } else { on_disk(&meta) };
     }
-    fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| disk_usage(&e.path(), progress, seen))
-                .sum()
-        })
-        .unwrap_or(0)
+    if !disks.contains(&meta.dev()) {
+        return 0;
+    }
+    top_level(path)
+        .iter()
+        .map(|child| disk_usage(child, disks, progress, seen))
+        .sum()
 }
 
 /// Each top-level entry of `dir` with its total size.
 fn entries_with_sizes(dir: &Path, progress: &Progress) -> Vec<Item> {
-    measure_each(top_level(dir), progress)
+    measure_each(on_same_disk(dir), progress)
 }
 
 /// Measures each path, one progress unit per path.
@@ -455,7 +473,27 @@ pub(crate) fn measure_items(mut items: Vec<Item>, progress: &Progress) -> Vec<It
     items
 }
 
+/// `top_level` without other disks mounted in `dir`.
+fn on_same_disk(dir: &Path) -> Vec<PathBuf> {
+    let disks = disks_of(dir);
+    let mut paths = top_level(dir);
+    paths.retain(|p| fs::symlink_metadata(p).is_ok_and(|m| disks.contains(&m.dev())));
+    paths
+}
+
+/// Whether `dir` can be opened in time. A stuck attempt can't be stopped, only left behind.
+fn answers_within(limit: Duration, dir: &Path) -> bool {
+    let (send, receive) = mpsc::channel();
+    let dir = dir.to_path_buf();
+    thread::spawn(move || send.send(fs::read_dir(dir).is_ok()));
+    receive.recv_timeout(limit).unwrap_or(false)
+}
+
 fn top_level(dir: &Path) -> Vec<PathBuf> {
+    // macOS can leave a request to open iCloud Drive unanswered, which would hang the scan.
+    if dir.ends_with("Library/Mobile Documents") && !answers_within(ICLOUD_TIMEOUT, dir) {
+        return vec![];
+    }
     fs::read_dir(dir)
         .map(|entries| entries.flatten().map(|e| e.path()).collect())
         .unwrap_or_default()
@@ -472,29 +510,40 @@ fn walk_files_with_progress(
     progress: &Progress,
     visit: &mut impl FnMut(PathBuf, &Metadata),
 ) {
+    let disks = disks_of(dir);
     let entries = top_level(dir);
     progress.begin(step, entries.len());
     for path in entries {
         if progress.is_cancelled() {
             return;
         }
-        visit_path(path, progress, visit);
+        visit_path(path, disks, progress, visit);
         progress.advance(1);
     }
 }
 
 /// Calls `visit` for every regular file under `dir`.
-fn walk_files(dir: &Path, progress: &Progress, visit: &mut impl FnMut(PathBuf, &Metadata)) {
+fn walk_files(
+    dir: &Path,
+    disks: Disks,
+    progress: &Progress,
+    visit: &mut impl FnMut(PathBuf, &Metadata),
+) {
     for path in top_level(dir) {
         if progress.is_cancelled() {
             return;
         }
-        visit_path(path, progress, visit);
+        visit_path(path, disks, progress, visit);
     }
 }
 
-/// Visits a file, or walks into a folder. Skips hidden entries, symlinks and app bundles.
-fn visit_path(path: PathBuf, progress: &Progress, visit: &mut impl FnMut(PathBuf, &Metadata)) {
+/// Visits a file, or walks into a folder. Skips hidden entries, symlinks, app bundles and other disks.
+fn visit_path(
+    path: PathBuf,
+    disks: Disks,
+    progress: &Progress,
+    visit: &mut impl FnMut(PathBuf, &Metadata),
+) {
     let hidden = path
         .file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with('.'));
@@ -506,8 +555,8 @@ fn visit_path(path: PathBuf, progress: &Progress, visit: &mut impl FnMut(PathBuf
     }
     if meta.is_dir() {
         // Dirs with an extension are macOS bundles (.app, .photoslibrary); removing files inside breaks them.
-        if path.extension().is_none() {
-            walk_files(&path, progress, visit);
+        if path.extension().is_none() && disks.contains(&meta.dev()) {
+            walk_files(&path, disks, progress, visit);
         }
     } else if meta.is_file() {
         visit(path, &meta);
@@ -712,6 +761,27 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stays_off_other_disks() {
+        // /dev is a file system of its own on every Mac.
+        let start = disks_of(Path::new("/"));
+        assert!(start.contains(&fs::metadata("/Applications").unwrap().dev()));
+        assert!(!start.contains(&fs::metadata("/dev").unwrap().dev()));
+        let inside = on_same_disk(Path::new("/"));
+        assert!(inside.contains(&PathBuf::from("/Applications")));
+        assert!(!inside.contains(&PathBuf::from("/dev")));
+        assert!(answers_within(Duration::from_secs(10), Path::new("/")));
+        assert!(!answers_within(
+            Duration::from_secs(10),
+            Path::new("/no/such/folder")
+        ));
+        let progress = Progress::default();
+        assert_eq!(
+            disk_usage(Path::new("/dev"), start, &progress, &mut HashSet::new()),
+            0
+        );
     }
 
     #[test]
