@@ -55,6 +55,13 @@ pub fn open_full_disk_access_settings() {
         .spawn();
 }
 
+/// Opens System Settings › General › Login Items.
+pub fn open_login_items_settings() {
+    let _ = Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        .spawn();
+}
+
 /// Starts a fresh copy of the app once this one has had a second to quit.
 pub fn reopen_after_quit() -> std::io::Result<()> {
     let exe = std::env::current_exe()?;

@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, RichText};
 
 /// Seconds the highlight takes to slide to a newly selected item.
 const SLIDE_SECS: f32 = 0.18;
-const ITEM_HEIGHT: f32 = 40.0;
+const ITEM_HEIGHT: f32 = 36.0;
 
 pub struct NavItem<'a> {
     pub icon: &'a str,

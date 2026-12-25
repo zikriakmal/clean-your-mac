@@ -4,10 +4,12 @@ mod app;
 mod components;
 #[cfg(debug_assertions)]
 mod devshot;
+mod devtools;
 mod format;
 mod menu_bar;
 mod pages;
 mod scan;
+mod startup;
 mod system;
 mod tab;
 mod theme;

@@ -1,5 +1,6 @@
 //! Finding things to clean: walking folders, measuring sizes, spotting unused and duplicate files.
 
+use crate::devtools::{self, Tool};
 use crate::system::home;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
@@ -9,10 +10,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::thread;
 use std::time::SystemTime;
 
 /// Bytes read for the quick first-pass duplicate check.
 const PREFIX_BYTES: u64 = 64 * 1024;
+/// Folders measured at the same time.
+const MEASURE_THREADS: usize = 6;
 
 /// A file or folder found by a scan.
 pub struct Item {
@@ -24,6 +28,11 @@ pub struct Item {
     pub group: Option<usize>,
     /// Which part of Smart Scan found it; empty for the single-purpose scans.
     pub category: &'static str,
+    /// Shown instead of the file name and its folder, when those say little. Empty if unused.
+    pub label: String,
+    pub note: String,
+    /// Set when only this tool can remove it, permanently; everything else goes to the Trash.
+    pub tool: Option<Tool>,
 }
 
 impl Item {
@@ -35,10 +44,16 @@ impl Item {
             selected: false,
             group: None,
             category: "",
+            label: String::new(),
+            note: String::new(),
+            tool: None,
         }
     }
 
     pub fn name(&self) -> String {
+        if !self.label.is_empty() {
+            return self.label.clone();
+        }
         self.path
             .file_name()
             .unwrap_or_default()
@@ -47,6 +62,9 @@ impl Item {
     }
 
     pub fn parent(&self) -> String {
+        if !self.note.is_empty() {
+            return self.note.clone();
+        }
         self.path
             .parent()
             .map(|p| p.display().to_string())
@@ -82,7 +100,7 @@ impl ProgressSnapshot {
 
 impl Progress {
     /// Starts a new step made of `total` units of work.
-    fn begin(&self, step: &'static str, total: usize) {
+    pub(crate) fn begin(&self, step: &'static str, total: usize) {
         *self.step.lock().unwrap_or_else(|e| e.into_inner()) = step;
         self.done.store(0, Relaxed);
         self.total.store(total as u64, Relaxed);
@@ -144,9 +162,16 @@ const BUILD_DIRS: [(&str, &str); 2] = [("node_modules", "package.json"), ("targe
 const PROJECT_DEPTH: usize = 6;
 
 /// Developer tool caches, plus `node_modules` / Rust `target` folders under `projects`
-/// that haven't changed since `cutoff` (reinstall or rebuild them when needed).
+/// that haven't changed since `cutoff` (reinstall or rebuild them when needed), Android
+/// emulators, simulators and Docker's build cache.
 pub fn developer_junk(projects: &Path, cutoff: SystemTime, progress: &Progress) -> Vec<Item> {
-    developer_junk_in(&home(), projects, cutoff, progress)
+    let mut found = developer_junk_in(&home(), projects, cutoff, progress);
+    found.extend(devtools::simulators(progress));
+    found.extend(devtools::docker_build_cache(progress));
+    if progress.is_cancelled() {
+        return vec![];
+    }
+    found
 }
 
 fn developer_junk_in(
@@ -178,8 +203,10 @@ fn developer_junk_in(
     });
 
     let pre_select: HashSet<_> = caches.iter().filter(|c| c.1).map(|c| c.0.clone()).collect();
-    let paths = caches.into_iter().map(|c| c.0).chain(builds).collect();
-    let mut found = measure_each(paths, progress);
+    let paths = caches.into_iter().map(|c| c.0).chain(builds);
+    let mut found: Vec<Item> = paths.map(|path| Item::new(path, 0, true)).collect();
+    found.extend(devtools::android(home));
+    let mut found = measure_items(found, progress);
     for item in &mut found {
         item.selected = pre_select.contains(&item.path);
     }
@@ -341,25 +368,24 @@ pub fn duplicates(dir: &Path, progress: &Progress) -> Vec<Item> {
     found
 }
 
-/// Sizes of the big folders in a typical home, for the disk overview.
+/// Applications and everything directly in the home folder, hidden folders included, for the disk overview.
 pub fn main_folders(progress: &Progress) -> Vec<Item> {
-    let home = home();
-    let mut folders = vec![PathBuf::from("/Applications")];
-    folders.extend(
-        [
-            "Desktop",
-            "Documents",
-            "Downloads",
-            "Movies",
-            "Music",
-            "Pictures",
-            "Library",
-            ".Trash",
-        ]
-        .map(|d| home.join(d)),
-    );
-    folders.retain(|p| p.exists());
-    measure_each(folders, progress)
+    let mut paths = top_level(&home());
+    paths.push(PathBuf::from("/Applications"));
+    measure_each(paths, progress)
+}
+
+/// Everything directly in `dir` with its size, for looking inside a folder.
+pub fn folder_contents(dir: &Path, progress: &Progress) -> Vec<Item> {
+    entries_with_sizes(dir, progress)
+}
+
+/// Bytes in app caches and logs: what Smart Scan always pre-selects.
+// shortcut: leaves out duplicates, because reading Downloads unasked can make macOS show a
+// permission prompt; add them if the reminder should match Smart Scan's total.
+pub fn safe_to_clean(progress: &Progress) -> u64 {
+    let found = app_caches(progress).into_iter().chain(logs(progress));
+    found.map(|item| item.size).sum()
 }
 
 /// Total size of a file or folder; symlinks are not followed. Stops early (returning a partial size) if cancelled.
@@ -403,16 +429,30 @@ fn entries_with_sizes(dir: &Path, progress: &Progress) -> Vec<Item> {
 
 /// Measures each path, one progress unit per path.
 pub(crate) fn measure_each(paths: Vec<PathBuf>, progress: &Progress) -> Vec<Item> {
-    progress.begin("Measuring folders", paths.len());
-    paths
-        .into_iter()
-        .map(|path| {
-            let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-            let item = Item::new(path.clone(), size_of(&path, progress), is_dir);
-            progress.advance(1);
-            item
-        })
-        .collect()
+    let items = paths.into_iter().map(|path| {
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        Item::new(path, 0, is_dir)
+    });
+    measure_items(items.collect(), progress)
+}
+
+/// Fills in the size of each item, one progress unit per item.
+pub(crate) fn measure_items(mut items: Vec<Item>, progress: &Progress) -> Vec<Item> {
+    progress.begin("Measuring folders", items.len());
+    // Mostly waiting for the disk, so a few folders at a time finish much sooner than one by one.
+    let queue = Mutex::new(items.iter_mut());
+    let next = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+    thread::scope(|scope| {
+        for _ in 0..MEASURE_THREADS {
+            scope.spawn(|| {
+                while let Some(item) = next() {
+                    item.size = size_of(&item.path, progress);
+                    progress.advance(1);
+                }
+            });
+        }
+    });
+    items
 }
 
 fn top_level(dir: &Path) -> Vec<PathBuf> {

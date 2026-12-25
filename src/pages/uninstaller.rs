@@ -38,12 +38,13 @@ pub fn app_list(
         .collect();
     let mut clicked = None;
     card().inner_margin(6).show(ui, |ui| {
+        // Set before `show_rows`, which counts this spacing into every row's height.
+        ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             ROW_HEIGHT,
             shown.len(),
             |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 for app in &shown[range] {
                     if app_row(ui, app, icons.get(&app.path)).clicked() {
                         clicked = Some(app.path.clone());

@@ -18,6 +18,7 @@ pub struct MenuBar {
     open: MenuItem,
     smart_scan: MenuItem,
     open_at_login: CheckMenuItem,
+    weekly_reminder: CheckMenuItem,
     /// Added to the menu once a newer release is found.
     update: Option<MenuItem>,
     quit: MenuItem,
@@ -29,6 +30,7 @@ pub enum MenuAction {
     Open,
     SmartScan,
     ToggleOpenAtLogin,
+    ToggleWeeklyReminder,
     Update,
     Quit,
 }
@@ -44,6 +46,7 @@ impl MenuBar {
         let smart_scan = MenuItem::new("Smart Scan…", true, None);
         let open_at_login =
             CheckMenuItem::new("Open at Login", true, system::opens_at_login(), None);
+        let weekly_reminder = CheckMenuItem::new("Weekly Cleanup Reminder", true, true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::with_items(&[
             &used,
@@ -54,6 +57,7 @@ impl MenuBar {
             &open,
             &smart_scan,
             &open_at_login,
+            &weekly_reminder,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -84,6 +88,7 @@ impl MenuBar {
             open,
             smart_scan,
             open_at_login,
+            weekly_reminder,
             update: None,
             quit,
             clicks,
@@ -124,6 +129,10 @@ impl MenuBar {
         self.open_at_login.set_checked(on);
     }
 
+    pub fn set_weekly_reminder(&self, on: bool) {
+        self.weekly_reminder.set_checked(on);
+    }
+
     /// Adds "Update available: vX" above Open, once.
     pub fn show_update(&mut self, version: &str) {
         if self.update.is_none() {
@@ -145,6 +154,9 @@ impl MenuBar {
             }
             if event.id() == self.open_at_login.id() {
                 return Some(MenuAction::ToggleOpenAtLogin);
+            }
+            if event.id() == self.weekly_reminder.id() {
+                return Some(MenuAction::ToggleWeeklyReminder);
             }
             if self.update.as_ref().is_some_and(|u| event.id() == u.id()) {
                 return Some(MenuAction::Update);

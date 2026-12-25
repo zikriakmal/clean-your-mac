@@ -20,20 +20,22 @@
 ## Features
 
 - **Smart Scan.** One click scans caches, logs, duplicates and old files in Downloads. You get a card per category and one list to review. Caches and logs are pre-selected because they're safe to remove; your own files are not.
-- **Developer Junk.** Finds Xcode DerivedData, device support files and simulator caches; npm, Yarn, pip, Gradle, Cargo, Go and CocoaPods caches; and Homebrew downloads. It also finds `node_modules` and Rust `target` folders in projects you haven't built for N days. Xcode Archives are listed but never pre-selected, because you need them to read crash reports.
+- **Developer Junk.** Lists Android emulators and system images, iOS simulators and Docker's build cache, each on its own row and never pre-selected. Docker and simulators can only be cleaned by their own tools, which delete permanently, so the app names each one and asks first. It also finds Xcode DerivedData, device support files and simulator caches; npm, Yarn, pip, Gradle, Cargo, Go and CocoaPods caches; and Homebrew downloads, plus `node_modules` and Rust `target` folders in projects you haven't built for N days. Xcode Archives are listed but never pre-selected, because you need them to read crash reports.
 - **App Uninstaller.** Lists every app with its icon and size, biggest first, with search. Click an app to see it plus everything it left in `~/Library` (Application Support, Caches, Containers, Preferences, saved state and more). It matches files by exact name or bundle ID only, so another app's files are never picked up. If the app is running, you're warned and can quit it from there. Apps macOS protects (Safari and other built-ins) are hidden.
+- **Startup Items.** Shows what apps have set to start by themselves. Switch off the ones in your own account; for the ones installed for the whole Mac there's a shortcut to Login Items in System Settings.
 - **Large Files.** Lists every file over a size you choose (500 MB by default) in any folder.
 - **Duplicates.** Finds files with identical contents. It narrows down by size and hash, then confirms every match byte for byte, and skips hard links. The oldest copy of each file is kept and the other copies are pre-selected.
-- **Disk Overview.** See how full your disk is and which folders (Library, Applications, Downloads, Movies…) take the most space.
+- **Disk Overview.** See how full your disk is and what takes the most space, hidden folders included. Click a folder to look inside it.
 - **App Caches, Logs and Unused Files.** Browse `~/Library/Caches` and `~/Library/Logs` by size, or find files in any folder you haven't opened or changed for N days.
 - **Real sizes.** Sizes are the space files actually take on disk, like Finder shows, so sparse and compressed files aren't overstated and hard links count once.
 - **Low-space alert.** When free space drops below 10 GB, you get a macOS notification and the menu bar shows ⚠. Its menu has a **Smart Scan…** shortcut.
+- **Weekly cleanup reminder.** Once a week the app measures caches and logs in the background and notifies you when 500 MB or more can go. It never removes anything. Turn it off in the menu bar.
 - **Menu bar summary.** While the app runs, free space shows in the macOS menu bar. Click it to see used, free and total space, open the app, or turn on **Open at Login**.
 - **Stays running.** Closing the window hides the app instead of quitting, so the menu bar and low-space alert keep working. Click the Dock icon or **Open** in the menu bar to bring it back; ⌘Q or **Quit** in the menu bar quits.
 - **Remembers your settings.** Folders, days, minimum size and the window size are kept between launches.
 - **Update check.** Once a day the app asks GitHub for the latest release (nothing else is sent). When there's a newer version, a link appears under the version number and in the menu bar menu.
 - **Full Disk Access hint.** If macOS is hiding protected folders from the app, a banner says so, opens the right Settings page, and goes away once access is on.
-- **Safe by design.** Nothing is deleted directly. Files go to the Trash and stay there until you empty it, and every Trash action asks you to confirm first.
+- **Safe by design.** Files go to the Trash and stay there until you empty it, and every action asks you to confirm first. The only exceptions are Docker's build cache and iOS simulators, which are clearly marked as permanent.
 - **Live progress.** Every scan shows a percentage and can be cancelled at any time. Right-click any file to show it in Finder.
 
 | Developer Junk | App Uninstaller |
@@ -83,7 +85,7 @@ cargo test
 ```
 
 - **Scan tests** (`src/scan.rs`, `src/uninstall.rs`, `src/system.rs`) run each scan on temporary folders. They cover unused files, duplicates (including the byte-for-byte check), on-disk sizes, Smart Scan, developer junk, large files, cancelling, leftover matching, running-app detection and the low-space alert.
-- **UI tests** (`src/app/tests.rs`) use [egui_kittest](https://crates.io/crates/egui_kittest) to drive the real app headlessly through its accessibility tree. They click sidebar items, run a scan, press Cancel, and check that Move to Trash and Empty Trash ask before doing anything. They never actually trash files, except one test on throwaway folders that only runs with `cargo test -- --ignored`.
+- **UI tests** (`src/app/tests.rs`) use [egui_kittest](https://crates.io/crates/egui_kittest) to drive the real app headlessly through its accessibility tree. They click sidebar items, run a scan, press Cancel, and check that Move to Trash and Empty Trash ask before doing anything. They never actually trash files, except one test on throwaway folders that only runs with `cargo test -- --ignored`, along with tests that create and delete a simulator and flip this app's own login item.
 
 CI runs all of them on every push.
 
@@ -121,6 +123,8 @@ src/
 ├── system.rs        macOS: Trash, Finder, free disk space
 ├── menu_bar.rs      the menu bar summary
 ├── uninstall.rs     lists apps and finds their leftover files
+├── devtools.rs      Docker, iOS simulators and Android emulators
+├── startup.rs       what starts by itself
 ├── theme.rs         colors and widget styling
 ├── components/      reusable UI: Button, SideNav, cards, dialog, progress…
 └── pages/           screens built from those components

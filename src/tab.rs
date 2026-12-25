@@ -11,13 +11,14 @@ pub enum Tab {
     Duplicates,
     DevJunk,
     Uninstall,
+    Startup,
     LargeFiles,
     Disk,
 }
 
 impl Tab {
     /// Sidebar order.
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Smart,
         Tab::Caches,
         Tab::Logs,
@@ -25,6 +26,7 @@ impl Tab {
         Tab::Duplicates,
         Tab::DevJunk,
         Tab::Uninstall,
+        Tab::Startup,
         Tab::LargeFiles,
         Tab::Disk,
     ];
@@ -38,6 +40,7 @@ impl Tab {
             Tab::Duplicates => "Duplicates",
             Tab::DevJunk => "Developer Junk",
             Tab::Uninstall => "Uninstaller",
+            Tab::Startup => "Startup Items",
             Tab::LargeFiles => "Large Files",
             Tab::Disk => "Disk Overview",
         }
@@ -52,6 +55,7 @@ impl Tab {
             Tab::Duplicates => icon::COPY,
             Tab::DevJunk => icon::CODE,
             Tab::Uninstall => icon::PACKAGE,
+            Tab::Startup => icon::POWER,
             Tab::LargeFiles => icon::FILE_ARROW_UP,
             Tab::Disk => icon::HARD_DRIVES,
         }
@@ -61,7 +65,7 @@ impl Tab {
     pub fn group(self) -> &'static str {
         match self {
             Tab::Smart => "SMART",
-            Tab::Uninstall => "APPS",
+            Tab::Uninstall | Tab::Startup => "APPS",
             Tab::LargeFiles | Tab::Disk => "INSIGHTS",
             _ => "CLEAN UP",
         }
@@ -81,14 +85,17 @@ impl Tab {
                 "Files with identical contents. The oldest copy of each is kept; the other copies are pre-selected."
             }
             Tab::DevJunk => {
-                "Xcode, npm, Yarn, Gradle, Cargo and Homebrew caches, plus node_modules and Rust target folders of projects you haven't built lately."
+                "Developer tool caches, simulators, Android emulators and old project build folders. Start Docker first to include its build cache."
             }
             Tab::Uninstall => {
                 "Pick an app to remove it together with the settings, caches and data it left in your Library."
             }
+            Tab::Startup => {
+                "What apps have set to start by themselves. Changes apply the next time you log in."
+            }
             Tab::LargeFiles => "The biggest files in a folder, so you can decide what to keep.",
             Tab::Disk => {
-                "How full your disk is, and which of your main folders take the most space."
+                "How full your disk is and what takes the space. Click a folder to look inside."
             }
         }
     }

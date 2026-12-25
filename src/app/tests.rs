@@ -195,12 +195,9 @@ fn empty_trash_asks_first() {
 #[test]
 fn smart_scan_shows_a_card_per_category() {
     let item = |name: &str, size, category, selected| Item {
-        path: PathBuf::from("/tmp").join(name),
-        size,
-        is_dir: false,
         selected,
-        group: None,
         category,
+        ..Item::new(PathBuf::from("/tmp").join(name), size, false)
     };
     let mut harness = harness();
     harness.state_mut().items = vec![
@@ -280,6 +277,8 @@ fn settings_survive_a_restart() {
     before.folder = "/tmp/a".into();
     before.unused_days = 30;
     before.large_min_mb = 2000;
+    before.weekly_reminder = false;
+    before.reminded_at = 1234;
     let mut storage = Memory::default();
     before.store(&mut storage);
 
@@ -288,9 +287,153 @@ fn settings_survive_a_restart() {
     assert_eq!(after.folder, "/tmp/a");
     assert_eq!((after.unused_days, after.large_min_mb), (30, 2000));
     assert_eq!(after.large_folder, before.large_folder);
+    assert_eq!((after.weekly_reminder, after.reminded_at), (false, 1234));
 
     // A damaged value falls back to the default instead of failing.
     eframe::Storage::set_string(&mut storage, "unused_days", "soon".into());
     after.restore(&storage);
     assert_eq!(after.unused_days, 30);
+}
+
+#[test]
+fn permanent_deletes_are_named_and_failures_stay_listed() {
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::Tab, "Developer Junk")
+        .click();
+    harness.run_steps(30);
+    // `false` stands in for docker: it runs, deletes nothing and fails.
+    let mut cache = Item::new(PathBuf::from("/tmp/docker"), 2048, false);
+    cache.label = "Docker build cache".into();
+    cache.tool = Some(Tool::DockerBuildCache {
+        docker: "/usr/bin/false".into(),
+        host: "unix:///none".into(),
+    });
+    let mut gone = Item::new(PathBuf::from("/tmp/other"), 1024, false);
+    gone.label = "Other cache".into();
+    gone.tool = Some(Tool::DockerBuildCache {
+        docker: "/usr/bin/true".into(),
+        host: "unix:///none".into(),
+    });
+    harness.state_mut().items = vec![cache, gone];
+    harness.run_steps(30);
+    assert!(harness.query_by_label("Move to Trash").is_some());
+    harness.get_by_label("Select all").click();
+    harness.run_steps(5);
+    harness.get_by_label("Delete…").click();
+    harness.run_steps(10);
+    assert!(harness.query_by_label("Delete permanently?").is_some());
+    assert!(
+        harness
+            .query_by_label_contains("Docker build cache (2.0 KB)")
+            .is_some()
+    );
+    assert_eq!(harness.state().items.len(), 2, "nothing happens before Yes");
+
+    harness.get_by_label("Delete").click();
+    harness.step();
+    for _ in 0..500 {
+        harness.step();
+        if !harness.state().is_busy() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let left: Vec<_> = harness.state().items.iter().map(Item::name).collect();
+    assert_eq!(left, ["Docker build cache"]);
+    assert!(
+        harness
+            .state()
+            .status
+            .starts_with("Could not delete Docker build cache")
+    );
+    assert_eq!(harness.state().trashed, 0);
+}
+
+#[test]
+fn disk_overview_opens_folders_and_goes_back() {
+    let dir = temp_dir("explore");
+    fs::create_dir_all(dir.join("com.example.big/inner")).unwrap();
+    fs::write(dir.join("com.example.big/inner/data"), vec![1u8; 50_000]).unwrap();
+    fs::write(dir.join("note.txt"), "hi").unwrap();
+
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::Tab, "Disk Overview")
+        .click();
+    harness.run_steps(30);
+    harness.state_mut().open_folder(dir.clone());
+    harness.step();
+    wait_for_scan(&mut harness);
+    assert!(
+        harness.query_by_label("Look inside note.txt").is_none(),
+        "files can't be opened"
+    );
+    harness.get_by_label("Look inside com.example.big").click();
+    harness.step();
+    wait_for_scan(&mut harness);
+    assert!(harness.query_by_label("Look inside inner").is_some());
+    assert!(harness.query_by_label("Move to Trash").is_none());
+
+    harness.get_by_label("Back").click();
+    harness.run_steps(30);
+    assert!(
+        harness
+            .query_by_label("Look inside com.example.big")
+            .is_some()
+    );
+    harness.get_by_label("Back").click();
+    harness.run_steps(30);
+    assert!(harness.state().disk_trail.is_empty());
+    assert!(harness.query_by_label("Back").is_none());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_my_startup_items_get_a_switch() {
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::Tab, "Startup Items")
+        .click();
+    harness.run_steps(5);
+    let item = |name: &str, mine| StartupItem {
+        label: format!("com.{name}"),
+        name: name.into(),
+        detail: String::new(),
+        path: "/tmp/x.plist".into(),
+        enabled: true,
+        mine,
+    };
+    harness.state_mut().startup_loader = None;
+    harness.state_mut().startup_items = vec![item("Mine", true), item("Shared", false)];
+    harness.run_steps(30);
+    assert!(harness.query_by_label("Mine starts by itself").is_some());
+    assert!(harness.query_by_label("Shared starts by itself").is_none());
+    assert!(harness.query_by_label("Login Items Settings").is_some());
+    assert!(harness.query_by_label("Scan").is_none());
+}
+
+#[test]
+fn reminder_comes_once_a_week() {
+    let now = unix_now();
+    assert!(!reminder_due(now, now));
+    assert!(!reminder_due(now - 6 * SECS_PER_DAY, now));
+    assert!(reminder_due(now - 7 * SECS_PER_DAY, now));
+    assert!(
+        reminder_due(now + 400 * SECS_PER_DAY, now),
+        "clock was wrong"
+    );
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(None, None);
+    app.drive_weekly_reminder(&ctx);
+    assert!(app.reminder_scan.is_none(), "a new install waits a week");
+    app.reminded_at = now - 8 * SECS_PER_DAY;
+    app.weekly_reminder = false;
+    app.drive_weekly_reminder(&ctx);
+    assert!(app.reminder_scan.is_none(), "off means no scan");
+    app.weekly_reminder = true;
+    app.drive_weekly_reminder(&ctx);
+    assert!(app.reminder_scan.is_some());
+    assert!(!reminder_due(app.reminded_at, unix_now()));
 }

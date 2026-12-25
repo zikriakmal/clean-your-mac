@@ -5,6 +5,7 @@ use crate::components::dialog::{self, Answer};
 use crate::components::empty_state::empty_state;
 use crate::components::page_header::page_header;
 use crate::components::side_nav::{NavItem, SideNav};
+use crate::devtools::{self, Tool};
 use crate::format::format_size;
 use crate::menu_bar::{MenuAction, MenuBar};
 use crate::pages::uninstaller::DetailClick;
@@ -13,6 +14,7 @@ use crate::pages::{
     scan_controls::{AccessClick, ScanClick, Setting},
 };
 use crate::scan::{self, Item, Progress};
+use crate::startup::{self, StartupItem};
 use crate::system::{self, DiskSpace};
 use crate::tab::Tab;
 use crate::theme;
@@ -29,6 +31,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 const READY: &str = "Run a scan to see what can be cleaned.";
 const SECS_PER_DAY: u64 = 86_400;
+const REMINDER_EVERY_SECS: u64 = 7 * SECS_PER_DAY;
+/// Less than this isn't worth a weekly reminder.
+const REMINDER_MIN: u64 = 500 * 1024 * 1024;
 /// Below this window width the sidebar shows icons only.
 const COMPACT_WIDTH: f32 = 860.0;
 /// Height of the transparent title bar. It still takes the clicks (for dragging and the
@@ -52,12 +57,24 @@ struct PendingScan {
     progress: Arc<Progress>,
 }
 
+/// Permanent deletions running on a background thread.
+struct PendingDelete {
+    result: Receiver<Vec<(PathBuf, Result<(), String>)>>,
+    /// What went wrong with the items that went to the Trash, shown when this is done.
+    problem: Option<String>,
+}
+
 pub struct App {
     tab: Tab,
     /// Results of the last scan, biggest first.
     items: Vec<Item>,
     /// Set while a scan runs on a background thread.
     pending_scan: Option<PendingScan>,
+    pending_delete: Option<PendingDelete>,
+    /// Folders opened in Disk Overview, outermost first, each with the list it was opened from.
+    disk_trail: Vec<(PathBuf, Vec<Item>)>,
+    startup_items: Vec<StartupItem>,
+    startup_loader: Option<Receiver<Vec<StartupItem>>>,
     /// Folder for the Unused Files and Duplicates scans.
     folder: String,
     unused_days: u64,
@@ -81,6 +98,10 @@ pub struct App {
     /// Readable only with Full Disk Access: ~/Library/Safari, protected on every Mac.
     protected_folder: PathBuf,
     access_checked_at: f64,
+    /// Whether to say weekly how much can be cleaned, and when that last happened (Unix time).
+    weekly_reminder: bool,
+    reminded_at: u64,
+    reminder_scan: Option<Receiver<u64>>,
     /// Set once the low-space notification was shown, until space recovers.
     low_space_warned: bool,
     status: String,
@@ -119,6 +140,10 @@ impl App {
             tab: Tab::Smart,
             items: vec![],
             pending_scan: None,
+            pending_delete: None,
+            disk_trail: vec![],
+            startup_items: vec![],
+            startup_loader: None,
             folder: system::home().join("Downloads").to_string_lossy().into(),
             unused_days: 90,
             projects_folder: system::home().to_string_lossy().into(),
@@ -131,6 +156,9 @@ impl App {
             icon_loader: None,
             app_running: false,
             app_running_at: f64::NEG_INFINITY,
+            weekly_reminder: true,
+            reminded_at: unix_now(),
+            reminder_scan: None,
             low_space_warned: false,
             full_disk_access: system::has_full_disk_access(&protected_folder),
             protected_folder,
@@ -172,6 +200,11 @@ impl App {
         }
         self.unused_days = number("unused_days").unwrap_or(self.unused_days);
         self.large_min_mb = number("large_min_mb").unwrap_or(self.large_min_mb);
+        self.reminded_at = number("reminded_at").unwrap_or(self.reminded_at);
+        self.weekly_reminder = storage.get_string("weekly_reminder").as_deref() != Some("false");
+        if let Some(menu_bar) = &self.menu_bar {
+            menu_bar.set_weekly_reminder(self.weekly_reminder);
+        }
     }
 
     fn store(&self, storage: &mut dyn eframe::Storage) {
@@ -180,6 +213,8 @@ impl App {
         storage.set_string("large_folder", self.large_folder.clone());
         storage.set_string("unused_days", self.unused_days.to_string());
         storage.set_string("large_min_mb", self.large_min_mb.to_string());
+        storage.set_string("reminded_at", self.reminded_at.to_string());
+        storage.set_string("weekly_reminder", self.weekly_reminder.to_string());
     }
 }
 
@@ -188,14 +223,23 @@ impl App {
         self.pending_scan.is_some()
     }
 
+    /// Scanning or deleting; either way the results can't be acted on yet.
+    fn is_busy(&self) -> bool {
+        self.is_scanning() || self.pending_delete.is_some()
+    }
+
     fn select_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tab = tab;
             self.page_since = self.now;
             self.items.clear();
+            self.disk_trail.clear();
             self.status = READY.into();
             if tab == Tab::Uninstall && self.apps.is_empty() {
                 self.start_scan();
+            }
+            if tab == Tab::Startup {
+                self.load_startup_items();
             }
         }
     }
@@ -210,7 +254,11 @@ impl App {
             }
             Tab::Caches => self.scan_in_background(scan::app_caches),
             Tab::Logs => self.scan_in_background(scan::logs),
-            Tab::Disk => self.scan_in_background(scan::main_folders),
+            Tab::Disk => match self.disk_trail.last().map(|(folder, _)| folder.clone()) {
+                None => self.scan_in_background(scan::main_folders),
+                Some(folder) => self.scan_in_background(move |p| scan::folder_contents(&folder, p)),
+            },
+            Tab::Startup => self.load_startup_items(),
             Tab::Duplicates => {
                 let folder = PathBuf::from(&self.folder);
                 self.scan_in_background(move |p| scan::duplicates(&folder, p));
@@ -260,7 +308,63 @@ impl App {
         if let Some(scan) = self.pending_scan.take() {
             scan.progress.cancel();
         }
+        self.leave_folder();
         self.status = "Scan cancelled.".into();
+    }
+
+    /// Looks inside a folder on Disk Overview, keeping the current list for Back.
+    fn open_folder(&mut self, folder: PathBuf) {
+        self.disk_trail
+            .push((folder, std::mem::take(&mut self.items)));
+        self.start_scan();
+    }
+
+    /// Back to the list the current folder was opened from, if any.
+    fn leave_folder(&mut self) {
+        if let Some((_, items)) = self.disk_trail.pop() {
+            self.items = items;
+            self.results_since = self.now;
+            self.status = format!("{} items.", self.items.len());
+        }
+    }
+
+    /// Reads the startup items off the UI thread: it runs a macOS tool per file.
+    fn load_startup_items(&mut self) {
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || send.send(startup::startup_items()));
+        self.startup_loader = Some(receive);
+        self.status = "Reading startup items…".into();
+    }
+
+    fn check_startup_loaded(&mut self, ctx: &egui::Context) {
+        let Some(loader) = &self.startup_loader else {
+            return;
+        };
+        match loader.try_recv() {
+            Ok(items) => {
+                self.startup_loader = None;
+                if self.tab == Tab::Startup {
+                    let on = items.iter().filter(|i| i.enabled).count();
+                    self.status = format!("{} startup items, {on} turned on.", items.len());
+                }
+                self.startup_items = items;
+            }
+            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(mpsc::TryRecvError::Disconnected) => self.startup_loader = None,
+        }
+    }
+
+    fn toggle_startup_item(&mut self, index: usize) {
+        let item = &mut self.startup_items[index];
+        let on = !item.enabled;
+        self.status = match startup::set_enabled(item, on) {
+            Ok(()) => {
+                item.enabled = on;
+                let state = if on { "on" } else { "off" };
+                format!("{} is {state} from your next login.", item.name)
+            }
+            Err(e) => format!("Could not change {}: {e}", item.name),
+        };
     }
 
     /// Picks up finished scan results; keeps repainting while waiting.
@@ -296,19 +400,26 @@ impl App {
         }
     }
 
-    /// Moves selected items to Trash. Items that fail stay in the list.
+    /// Moves selected items to the Trash, then deletes the ones only their own tool can remove
+    /// on a background thread. Items that fail stay in the list.
     fn trash_selected(&mut self) {
-        let selected: Vec<&Path> = self
-            .items
-            .iter()
-            .filter(|i| i.selected)
-            .map(|i| i.path.as_path())
+        let selected = || self.items.iter().filter(|i| i.selected);
+        let deletions: Vec<(PathBuf, Tool)> = selected()
+            .filter_map(|i| Some((i.path.clone(), i.tool.clone()?)))
             .collect();
-        let failed = system::move_to_trash(&selected);
+        let (running, mut paths): (Vec<PathBuf>, Vec<PathBuf>) = selected()
+            .filter(|i| i.tool.is_none())
+            .map(|i| i.path.clone())
+            .partition(|path| devtools::is_running_emulator(path));
+        paths.extend(paths.clone().iter().filter_map(|p| devtools::avd_ini(p)));
+
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let mut failed = system::move_to_trash(&paths);
+        failed.extend(running.iter().cloned());
 
         let mut moved = 0;
         self.items.retain(|item| {
-            let keep = !item.selected || failed.contains(&item.path);
+            let keep = !item.selected || item.tool.is_some() || failed.contains(&item.path);
             if !keep {
                 moved += item.size;
             }
@@ -321,14 +432,57 @@ impl App {
             self.items.clear();
         }
         self.disk = DiskSpace::of_home();
-        self.status = if failed.is_empty() {
-            "Moved to Trash.".into()
+        let problem = if !running.is_empty() {
+            Some("An Android emulator is open. Close it first, then try again.".to_string())
+        } else if !failed.is_empty() {
+            let count = failed.len();
+            Some(format!(
+                "{count} item(s) could not be moved (still listed)."
+            ))
         } else {
-            format!(
-                "{} item(s) could not be moved (still listed).",
-                failed.len()
-            )
+            None
         };
+        if deletions.is_empty() {
+            self.status = problem.unwrap_or("Moved to Trash.".into());
+            return;
+        }
+        self.status = format!("Deleting {} item(s) permanently…", deletions.len());
+        let (send, result) = mpsc::channel();
+        thread::spawn(move || {
+            let results = deletions
+                .into_iter()
+                .map(|(path, tool)| (path, tool.delete()));
+            send.send(results.collect())
+        });
+        self.pending_delete = Some(PendingDelete { result, problem });
+    }
+
+    /// Takes permanently deleted items off the list, and shows why any of them failed.
+    fn check_delete_finished(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.pending_delete else {
+            return;
+        };
+        let results = match pending.result.try_recv() {
+            Ok(results) => results,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => vec![],
+        };
+        let mut problem = self.pending_delete.take().and_then(|p| p.problem);
+        for (path, result) in results {
+            match result {
+                Ok(()) => self.items.retain(|i| i.path != path),
+                Err(e) => {
+                    let item = self.items.iter().find(|i| i.path == path);
+                    let name = item.map(Item::name).unwrap_or_default();
+                    problem = Some(format!("Could not delete {name}: {e}"));
+                }
+            }
+        }
+        self.disk = DiskSpace::of_home();
+        self.status = problem.unwrap_or("Done. Deleted permanently.".into());
     }
 
     fn empty_trash(&mut self) {
@@ -369,7 +523,18 @@ impl App {
                         icon::WARNING
                     );
                 }
-                ("Move to Trash?", message, "Move to Trash")
+                let permanent: Vec<String> = self
+                    .items
+                    .iter()
+                    .filter(|i| i.selected && i.tool.is_some())
+                    .map(|i| format!("{} ({})", i.name(), format_size(i.size)))
+                    .collect();
+                if permanent.is_empty() {
+                    ("Move to Trash?", message, "Move to Trash")
+                } else {
+                    let trashed = selected.len() - permanent.len();
+                    ("Delete permanently?", permanent_message(&permanent, trashed), "Delete")
+                }
             }
             Confirm::EmptyTrash => (
                 "Empty Trash?",
@@ -451,7 +616,7 @@ impl App {
                 system::show_app();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                if matches!(action, MenuAction::SmartScan) && !self.is_scanning() {
+                if matches!(action, MenuAction::SmartScan) && !self.is_busy() {
                     self.select_tab(Tab::Smart);
                     self.start_scan();
                 }
@@ -460,6 +625,14 @@ impl App {
                 let _ = system::set_open_at_login(!system::opens_at_login());
                 if let Some(menu_bar) = &self.menu_bar {
                     menu_bar.set_open_at_login(system::opens_at_login());
+                }
+            }
+            Some(MenuAction::ToggleWeeklyReminder) => {
+                self.weekly_reminder = !self.weekly_reminder;
+                // Counts from now, so turning it on doesn't start a scan right away.
+                self.reminded_at = unix_now();
+                if let Some(menu_bar) = &self.menu_bar {
+                    menu_bar.set_weekly_reminder(self.weekly_reminder);
                 }
             }
             Some(MenuAction::Update) => ctx.open_url(egui::OpenUrl::new_tab(update::RELEASES_URL)),
@@ -474,6 +647,7 @@ impl App {
             self.disk_read_at = Instant::now();
         }
         self.check_for_update(ctx);
+        self.drive_weekly_reminder(ctx);
         if let Some(disk) = self.disk
             && system::low_space_alert(disk.available, &mut self.low_space_warned)
         {
@@ -495,6 +669,32 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(MENU_BAR_REFRESH_SECS));
     }
 
+    /// Once a week, measures caches and logs in the background and says how much can go.
+    /// Never removes anything.
+    fn drive_weekly_reminder(&mut self, ctx: &egui::Context) {
+        if let Some(scan) = &self.reminder_scan
+            && let Ok(size) = scan.try_recv()
+        {
+            self.reminder_scan = None;
+            if size >= REMINDER_MIN && self.weekly_reminder {
+                system::notify(
+                    &format!("{} can be cleaned", format_size(size)),
+                    "Run Smart Scan from the menu bar to review it. Nothing was removed.",
+                );
+            }
+        }
+        if self.weekly_reminder && reminder_due(self.reminded_at, unix_now()) {
+            self.reminded_at = unix_now();
+            let (send, receive) = mpsc::channel();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = send.send(scan::safe_to_clean(&Progress::default()));
+                ctx.request_repaint();
+            });
+            self.reminder_scan = Some(receive);
+        }
+    }
+
     /// Debug only: sets up the page asked for by `CYM_*` env vars, then saves a screenshot.
     #[cfg(debug_assertions)]
     fn drive_screenshot(&mut self, ctx: &egui::Context) {
@@ -502,19 +702,24 @@ impl App {
             return;
         };
         if shot.frames == 0 {
-            if let Some(folder) = shot.folder.clone() {
-                self.folder = folder;
-            }
             if let Some(tab) = shot.tab {
                 self.select_tab(tab);
+            }
+            if let Some(folder) = shot.folder.clone() {
+                if self.tab == Tab::Disk {
+                    self.disk_trail.push((PathBuf::from(&folder), vec![]));
+                }
+                self.projects_folder = folder.clone();
+                self.folder = folder;
             }
             self.uninstall_app = shot.app.clone().map(PathBuf::from);
             if shot.scan {
                 self.start_scan();
             }
         }
-        let settled =
-            !self.is_scanning() && self.now - self.page_since.max(self.results_since) > 1.0;
+        let settled = !self.is_busy()
+            && self.startup_loader.is_none()
+            && self.now - self.page_since.max(self.results_since) > 1.0;
         shot.tick(ctx, settled);
         self.shot = Some(shot);
     }
@@ -528,7 +733,14 @@ impl App {
         let tab = self.tab;
         let (scan_click, empty_trash) =
             page_header(ui, tab.icon(), tab.title(), tab.description(), |ui| {
-                let scan = pages::scan_controls::scan_button(ui, busy);
+                if tab == Tab::Startup {
+                    if pages::startup::settings_button(ui) {
+                        system::open_login_items_settings();
+                    }
+                    return (None, false);
+                }
+                let scanning = self.is_scanning();
+                let scan = pages::scan_controls::scan_button(ui, scanning, !busy);
                 let empty = tab == Tab::Disk && pages::disk::empty_trash_button(ui, busy);
                 (scan, empty)
             });
@@ -542,7 +754,14 @@ impl App {
         }
 
         match tab {
-            Tab::Disk => pages::disk::overview(ui, self.disk, self.trashed, page),
+            Tab::Disk => match self.disk_trail.last() {
+                None => pages::disk::overview(ui, self.disk, self.trashed, page),
+                Some((folder, _)) => {
+                    if pages::disk::trail(ui, folder, busy) {
+                        self.leave_folder();
+                    }
+                }
+            },
             Tab::Unused => pages::scan_controls::folder_options(
                 ui,
                 &mut self.folder,
@@ -585,9 +804,9 @@ impl App {
                     }
                 }
             }
-            Tab::Smart | Tab::Caches | Tab::Logs => {}
+            Tab::Smart | Tab::Caches | Tab::Logs | Tab::Startup => {}
         }
-        if !self.full_disk_access && tab != Tab::Disk {
+        if !self.full_disk_access && !matches!(tab, Tab::Disk | Tab::Startup) {
             // Access is switched on in System Settings, so look again while the banner shows.
             if self.now - self.access_checked_at >= 1.0 {
                 self.full_disk_access = system::has_full_disk_access(&self.protected_folder);
@@ -610,6 +829,12 @@ impl App {
         let progress = self.pending_scan.as_ref().map(|s| s.progress.snapshot());
         pages::scan_controls::status(ui, progress, &self.status);
 
+        if tab == Tab::Startup {
+            if let Some(index) = pages::startup::list(ui, &self.startup_items) {
+                self.toggle_startup_item(index);
+            }
+            return;
+        }
         if tab == Tab::Uninstall && self.uninstall_app.is_none() {
             if !self.apps.is_empty() {
                 let apps = entrance(ui.ctx(), self.results_since);
@@ -628,7 +853,14 @@ impl App {
             return;
         }
         if self.items.is_empty() {
-            if !busy {
+            if !busy && !self.disk_trail.is_empty() {
+                empty_state(
+                    ui,
+                    icon::FOLDER_OPEN,
+                    "Nothing to see here",
+                    "The folder is empty, or macOS keeps it hidden from the app.",
+                );
+            } else if !busy {
                 empty_state(
                     ui,
                     icon::SPARKLE,
@@ -643,14 +875,19 @@ impl App {
         let results = entrance(ui.ctx(), self.results_since);
         ui.multiply_opacity(results);
         if tab == Tab::Disk {
-            pages::disk::breakdown(ui, &self.items, self.disk, results);
+            let opened = pages::disk::breakdown(ui, &self.items, self.disk, results);
+            if let Some(folder) = opened
+                && !busy
+            {
+                self.open_folder(folder);
+            }
         } else {
             if tab == Tab::Smart {
                 pages::cleanup::smart_summary(ui, &self.items, results);
             } else {
                 pages::cleanup::summary(ui, &self.items, results);
             }
-            pages::cleanup::list(ui, &mut self.items);
+            ui.add_enabled_ui(!busy, |ui| pages::cleanup::list(ui, &mut self.items));
         }
     }
 }
@@ -688,9 +925,11 @@ impl eframe::App for App {
         self.now = ui.ctx().input(|i| i.time);
         self.check_scan_finished(ui.ctx());
         self.check_icons_loaded(ui.ctx());
+        self.check_startup_loaded(ui.ctx());
+        self.check_delete_finished(ui.ctx());
         #[cfg(debug_assertions)]
         self.drive_screenshot(ui.ctx());
-        let busy = self.is_scanning();
+        let busy = self.is_busy();
         let compact = ui.ctx().content_rect().width() < COMPACT_WIDTH;
         let margin = if compact { 16 } else { 24 };
 
@@ -736,6 +975,9 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(margin, 12)),
                 )
                 .show(ui, |ui| {
+                    if busy {
+                        ui.disable(); // the selection is being deleted
+                    }
                     if pages::cleanup::action_bar(ui, &mut self.items) {
                         self.confirm = Some(Confirm::TrashSelected);
                     }
@@ -764,6 +1006,33 @@ impl eframe::App for App {
             self.confirm_dialog(&ui.ctx().clone(), action);
         }
     }
+}
+
+fn unix_now() -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs())
+}
+
+/// `abs_diff`, so a clock that was once set wrong can't silence the reminder for years.
+fn reminder_due(last: u64, now: u64) -> bool {
+    now.abs_diff(last) >= REMINDER_EVERY_SECS
+}
+
+/// Names what will be gone for good, so nothing is lost by surprise.
+fn permanent_message(names: &[String], trashed: usize) -> String {
+    const SHOWN: usize = 6;
+    let mut message = format!(
+        "{} These skip the Trash and can't be brought back:\n\n{}",
+        icon::WARNING,
+        names[..names.len().min(SHOWN)].join("\n")
+    );
+    if names.len() > SHOWN {
+        message += &format!("\nand {} more", names.len() - SHOWN);
+    }
+    if trashed > 0 {
+        message += &format!("\n\nThe other {trashed} item(s) go to the Trash.");
+    }
+    message
 }
 
 /// Number of duplicate groups where every copy is selected, i.e. nothing would be kept.

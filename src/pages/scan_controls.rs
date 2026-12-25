@@ -11,8 +11,8 @@ pub enum ScanClick {
     Cancel,
 }
 
-/// Scan, or Cancel while a scan runs.
-pub fn scan_button(ui: &mut egui::Ui, scanning: bool) -> Option<ScanClick> {
+/// Scan, or Cancel while a scan runs. Greyed out unless `enabled`.
+pub fn scan_button(ui: &mut egui::Ui, scanning: bool, enabled: bool) -> Option<ScanClick> {
     if scanning {
         Button::secondary("Cancel")
             .icon(icon::X)
@@ -23,6 +23,7 @@ pub fn scan_button(ui: &mut egui::Ui, scanning: bool) -> Option<ScanClick> {
         Button::primary("Scan")
             .icon(icon::MAGNIFYING_GLASS)
             .large()
+            .enabled(enabled)
             .show(ui)
             .then_some(ScanClick::Start)
     }

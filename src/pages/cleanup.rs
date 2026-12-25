@@ -49,12 +49,13 @@ pub fn smart_summary(ui: &mut egui::Ui, items: &[Item], appear: f32) {
 /// Scrollable list with a checkbox per item. Only visible rows are drawn.
 pub fn list(ui: &mut egui::Ui, items: &mut [Item]) {
     card().inner_margin(6).show(ui, |ui| {
+        // Set before `show_rows`, which counts this spacing into every row's height.
+        ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             ROW_HEIGHT,
             items.len(),
             |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 let first = range.start;
                 for (offset, item) in items[range].iter_mut().enumerate() {
                     // Duplicates are shaded per group so copies of one file read as a block.
@@ -114,8 +115,10 @@ fn row(ui: &mut egui::Ui, item: &mut Item, shaded: bool) {
         });
 }
 
-/// Select all / none and Move to Trash. Returns true when Move to Trash is clicked.
+/// Select all / none and Move to Trash, or Delete when that would skip the Trash for some items.
+/// Returns true when Move to Trash or Delete is clicked.
 pub fn action_bar(ui: &mut egui::Ui, items: &mut [Item]) -> bool {
+    let permanent = items.iter().any(|i| i.selected && i.tool.is_some());
     let selected: Vec<u64> = items
         .iter()
         .filter(|i| i.selected)
@@ -133,10 +136,14 @@ pub fn action_bar(ui: &mut egui::Ui, items: &mut [Item]) -> bool {
             items.iter_mut().for_each(|i| i.selected = false);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            trash_clicked = Button::danger("Move to Trash")
-                .icon(icon::TRASH)
-                .enabled(!selected.is_empty())
-                .show(ui);
+            trash_clicked = Button::danger(if permanent {
+                "Delete…"
+            } else {
+                "Move to Trash"
+            })
+            .icon(icon::TRASH)
+            .enabled(!selected.is_empty())
+            .show(ui);
             let summary = format!(
                 "{} selected · {}",
                 selected.len(),
